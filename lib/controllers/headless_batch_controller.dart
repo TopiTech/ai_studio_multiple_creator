@@ -790,7 +790,7 @@ class HeadlessBatchController extends ChangeNotifier {
       } catch (e) {
         if (!_isDisposed && currentRunSeq == _runSeq && !_stopRequested) {
           setGlobalNotice(
-            '参照画像の読み込みに失敗しました: ${_truncateNoticeText(e.toString())}',
+            '参照画像の読み込みに失敗しました: ${sanitizeErrorForUi(e, maxLength: _maxNoticeErrorLength)}',
             notify: false,
           );
           preserveCustomNotice = true;
@@ -1169,7 +1169,7 @@ class HeadlessBatchController extends ChangeNotifier {
               if (!_isDisposed && currentRunSeq == _runSeq) {
                 webAdapter.setPaneStatusMessage(
                   paneIndex,
-                  '自動生成 送信失敗: ${_truncateNoticeText(e.toString())}',
+                  '自動生成 送信失敗: ${sanitizeErrorForUi(e, maxLength: _maxNoticeErrorLength)}',
                   notify: true,
                 );
               }
@@ -1179,7 +1179,7 @@ class HeadlessBatchController extends ChangeNotifier {
               if (!_isDisposed && currentRunSeq == _runSeq) {
                 webAdapter.setPaneStatusMessage(
                   paneIndex,
-                  '自動生成 送信失敗: ${_truncateNoticeText(e.toString())}',
+                  '自動生成 送信失敗: ${sanitizeErrorForUi(e, maxLength: _maxNoticeErrorLength)}',
                   notify: true,
                 );
               }
@@ -1594,7 +1594,8 @@ class HeadlessBatchController extends ChangeNotifier {
         consecutiveRateLimitHits = 0;
       }
     } catch (e) {
-      stopReason = 'エラーが発生しました: ${_truncateNoticeText(e.toString())}';
+      stopReason =
+          'エラーが発生しました: ${sanitizeErrorForUi(e, maxLength: _maxNoticeErrorLength)}';
     } finally {
       if (currentRunSeq == _runSeq) {
         _isCleaningUp = true;

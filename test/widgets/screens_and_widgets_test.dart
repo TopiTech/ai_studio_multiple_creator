@@ -3838,6 +3838,17 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(const ValueKey('prompt_templates_button')));
+        for (var i = 0; i < 40; i++) {
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+              find.byType(LinearProgressIndicator).evaluate().isEmpty) {
+            break;
+          }
+        }
         await tester.pumpAndSettle();
 
         // Filter by category 'Anime' (both chip and tile badge might contain 'Anime', tap the ChoiceChip).

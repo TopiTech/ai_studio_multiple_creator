@@ -40,7 +40,8 @@ class LibraryController extends ChangeNotifier {
     this._onRejectedImagesPurged,
     this._runCoalesced,
     this._pageSize,
-  ) : _loadedWindowSize = _pageSize;
+  ) : _loadedWindowSize = _pageSize,
+      _committedLoadedWindowSize = _pageSize;
 
   static const int defaultPageSize = 40;
   static const int maxCachedSessions = 120;
@@ -127,7 +128,7 @@ class LibraryController extends ChangeNotifier {
   final Set<String> _deletingSessionIds = {};
   final Set<String> _excludedDeletingDuringRefresh = {};
   final Map<String, Future<void>> _inFlightDeletes = {};
-  final Map<String, int> _imageReviewSeq = {};
+  final Map<String, Future<void>> _inFlightImageReviews = {};
   Future<({int deletedImages, int deletedSessions, int freedBytes})>?
   _inFlightPurge;
 
@@ -163,7 +164,7 @@ class LibraryController extends ChangeNotifier {
   WorkspaceMode? _committedModeFilter;
   ReviewStatus? _committedStatusFilter;
   bool _committedFavoritesOnly = false;
-  int _committedLoadedWindowSize = defaultPageSize;
+  int _committedLoadedWindowSize;
 
   bool _isDisposed = false;
 
@@ -197,7 +198,7 @@ class LibraryController extends ChangeNotifier {
     _deletingSessionIds.clear();
     _excludedDeletingDuringRefresh.clear();
     _inFlightDeletes.clear();
-    _imageReviewSeq.clear();
+    _inFlightImageReviews.clear();
     _inFlightPurge = null;
     _offsetDirty = false;
     _trailingRefreshScheduled = false;
@@ -748,14 +749,47 @@ class LibraryController extends ChangeNotifier {
     ReviewStatus? status,
     bool? isFavorite,
     String? note,
+  }) {
+    if (_isDisposed) return Future<void>.value();
+    if (status == null && isFavorite == null && note == null) {
+      return Future<void>.value();
+    }
+    final previous = _inFlightImageReviews[imageId];
+    late final Future<void> current;
+    current = () async {
+      if (previous != null) {
+        try {
+          await previous;
+        } catch (_) {
+          // Prior failure must not block subsequent queued updates for this image.
+        }
+      }
+      if (_isDisposed) return;
+      await _updateImageReviewInternal(
+        imageId: imageId,
+        status: status,
+        isFavorite: isFavorite,
+        note: note,
+      );
+    }();
+    _inFlightImageReviews[imageId] = current;
+    return current.whenComplete(() {
+      if (identical(_inFlightImageReviews[imageId], current)) {
+        _inFlightImageReviews.remove(imageId);
+      }
+    });
+  }
+
+  Future<void> _updateImageReviewInternal({
+    required String imageId,
+    ReviewStatus? status,
+    bool? isFavorite,
+    String? note,
   }) async {
     if (_isDisposed) return;
-    if (status == null && isFavorite == null && note == null) return;
     final boundedNote = note == null
         ? null
         : _truncateUtf16(note, _maxReviewNoteLength);
-    final reviewSeq = (_imageReviewSeq[imageId] ?? 0) + 1;
-    _imageReviewSeq[imageId] = reviewSeq;
     final updatedRows = await _repository.updateImageReview(
       imageId: imageId,
       status: status,
@@ -766,48 +800,45 @@ class LibraryController extends ChangeNotifier {
     _libraryMutationSeq++;
     if (_isDisposed) return;
 
-    final isLatestForImage = _imageReviewSeq[imageId] == reviewSeq;
     var invalidatedActiveFilter = false;
-    if (isLatestForImage) {
-      _executeCoalesced(() {
-        _onReviewApplied?.call(
-          imageId,
-          status: status,
-          isFavorite: isFavorite,
-          note: boundedNote,
-        );
+    _executeCoalesced(() {
+      _onReviewApplied?.call(
+        imageId,
+        status: status,
+        isFavorite: isFavorite,
+        note: boundedNote,
+      );
 
-        final candidateSessions = <String, GenerationSession>{
-          ..._sessionsById,
-          if (_latestSession != null) _latestSession!.id: _latestSession!,
-          for (final s in _sessions) s.id: s,
-        };
-        for (final session in candidateSessions.values) {
-          if (isSessionDeleted(session.id)) continue;
-          final idx = session.images.indexWhere((img) => img.id == imageId);
-          if (idx >= 0) {
-            final updatedImages = List<GeneratedImageRecord>.of(session.images);
-            updatedImages[idx] = updatedImages[idx].copyWith(
-              status: status,
-              isFavorite: isFavorite,
-              note: boundedNote,
-            );
-            final updatedSession = session.copyWith(images: updatedImages);
-            if ((_statusFilter != null &&
-                    !updatedImages.any((img) => img.status == _statusFilter)) ||
-                (_favoritesOnly &&
-                    !updatedImages.any((img) => img.isFavorite))) {
-              if (_sessions.any((s) => s.id == session.id)) {
-                invalidatedActiveFilter = true;
-              }
+      final candidateSessions = <String, GenerationSession>{
+        ..._sessionsById,
+        if (_latestSession != null) _latestSession!.id: _latestSession!,
+        for (final s in _sessions) s.id: s,
+      };
+      for (final session in candidateSessions.values) {
+        if (isSessionDeleted(session.id)) continue;
+        final idx = session.images.indexWhere((img) => img.id == imageId);
+        if (idx >= 0) {
+          final updatedImages = List<GeneratedImageRecord>.of(session.images);
+          updatedImages[idx] = updatedImages[idx].copyWith(
+            status: status,
+            isFavorite: isFavorite,
+            note: boundedNote,
+          );
+          final updatedSession = session.copyWith(images: updatedImages);
+          if ((_statusFilter != null &&
+                  !updatedImages.any((img) => img.status == _statusFilter)) ||
+              (_favoritesOnly &&
+                  !updatedImages.any((img) => img.isFavorite))) {
+            if (_sessions.any((s) => s.id == session.id)) {
+              invalidatedActiveFilter = true;
             }
-            _replaceSessionInMemoryLists(updatedSession);
           }
+          _replaceSessionInMemoryLists(updatedSession);
         }
+      }
 
-        _safeNotifyListeners();
-      });
-    }
+      _safeNotifyListeners();
+    });
     try {
       await refreshLibrary();
     } catch (e) {

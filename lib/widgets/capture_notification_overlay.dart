@@ -8,6 +8,62 @@ import '../services/library_repository.dart';
 import 'image_export_actions.dart';
 import 'safe_file_image.dart';
 
+/// Tracks the Navigator route stack so [CaptureNotificationOverlay] can
+/// distinguish a transient [PopupRoute] covering its route from a full-screen
+/// [PageRoute] (even when a popup is opened on top of that page route).
+class CaptureOverlayRouteObserver extends NavigatorObserver {
+  final List<Route<dynamic>> _routeStack = <Route<dynamic>>[];
+
+  /// Returns `true` if [targetRoute] is tracked, has at least one route above
+  /// it, and every route above it is a [PopupRoute]. Returns `false` if it is
+  /// not covered or if any covering route is non-popup (e.g. a [PageRoute]).
+  /// Returns `null` if [targetRoute] is not tracked by this observer.
+  bool? isCoveredByPopupOnly(Route<dynamic> targetRoute) {
+    final targetIndex = _routeStack.lastIndexOf(targetRoute);
+    if (targetIndex < 0) return null;
+    if (targetIndex == _routeStack.length - 1) return false;
+    for (var i = targetIndex + 1; i < _routeStack.length; i++) {
+      if (_routeStack[i] is! PopupRoute<dynamic>) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _routeStack.add(route);
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _routeStack.remove(route);
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _routeStack.remove(route);
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    if (oldRoute != null) {
+      final index = _routeStack.lastIndexOf(oldRoute);
+      if (index >= 0) {
+        if (newRoute != null) {
+          _routeStack[index] = newRoute;
+        } else {
+          _routeStack.removeAt(index);
+        }
+        return;
+      }
+    }
+    if (newRoute != null) {
+      _routeStack.add(newRoute);
+    }
+  }
+}
+
 /// Top-right popup notification shown when images are captured from WebView.
 ///
 /// Aggregates bursts of captured images from the active session into a single
@@ -22,6 +78,7 @@ class CaptureNotificationOverlay extends StatefulWidget {
     this.pickDirectoryOverride,
     this.safWriterOverride,
     this.applyHorizontalSafeArea = true,
+    this.routeObserver,
   });
 
   final WorkspaceController controller;
@@ -30,6 +87,7 @@ class CaptureNotificationOverlay extends StatefulWidget {
   final PickDirectoryCallback? pickDirectoryOverride;
   final SafFileWriter? safWriterOverride;
   final bool applyHorizontalSafeArea;
+  final CaptureOverlayRouteObserver? routeObserver;
 
   @override
   State<CaptureNotificationOverlay> createState() =>
@@ -44,6 +102,7 @@ class _CaptureNotificationOverlayState
   final List<CapturedImageEvent> _activeEvents = [];
   final List<CapturedImageEvent> _deferredEvents = [];
   bool _truncatedBurst = false;
+  String? _deferredTruncatedSessionId;
   bool _visible = false;
   bool _isExporting = false;
   int _exportSeq = 0;
@@ -83,43 +142,38 @@ class _CaptureNotificationOverlayState
   bool _isCoveredByPopupRoute() {
     final route = ModalRoute.of(context);
     if (route == null || route.isCurrent) return false;
-    final navigator = Navigator.maybeOf(context);
-    if (navigator == null) return false;
-    // Check if the route covering us is transient (PopupRoute) vs full-screen PageRoute.
-    var sawUs = false;
-    var coveredByPopup = false;
-    navigator.popUntil((r) {
-      if (identical(r, route)) {
-        sawUs = true;
-      } else if (!sawUs) {
-        if (r is PopupRoute) {
-          coveredByPopup = true;
-        } else if (r is PageRoute) {
-          coveredByPopup = false;
-        }
-      }
-      return true;
+    return widget.routeObserver?.isCoveredByPopupOnly(route) ?? false;
+  }
+
+  void _flushDeferredEventsIfCurrent() {
+    if (!_isCurrentRoute || _deferredEvents.isEmpty) return;
+    final pending = _deferredEvents.toList();
+    final truncatedSessionId = _deferredTruncatedSessionId;
+    _deferredEvents.clear();
+    _deferredTruncatedSessionId = null;
+    pending.removeWhere((e) {
+      final session = widget.controller.findSessionById(e.sessionId);
+      return session == null ||
+          !session.images.any((img) => img.id == e.record.id);
     });
-    return coveredByPopup;
+    if (pending.isNotEmpty) {
+      _enqueueVisibleEvents(pending);
+      if (truncatedSessionId != null &&
+          _visible &&
+          _activeEvents.isNotEmpty &&
+          _activeEvents.last.sessionId == truncatedSessionId) {
+        _truncatedBurst = true;
+      }
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final nextIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
-    final becameCurrent = !_isCurrentRoute && nextIsCurrent;
     _isCurrentRoute = nextIsCurrent;
-    if (becameCurrent && _deferredEvents.isNotEmpty) {
-      final pending = _deferredEvents.toList();
-      _deferredEvents.clear();
-      pending.removeWhere((e) {
-        final session = widget.controller.findSessionById(e.sessionId);
-        return session == null ||
-            !session.images.any((img) => img.id == e.record.id);
-      });
-      if (pending.isNotEmpty) {
-        _enqueueVisibleEvents(pending);
-      }
+    if (nextIsCurrent) {
+      _flushDeferredEventsIfCurrent();
     }
   }
 
@@ -134,15 +188,21 @@ class _CaptureNotificationOverlayState
       _activeEvents.clear();
       _deferredEvents.clear();
       _truncatedBurst = false;
+      _deferredTruncatedSessionId = null;
       _visible = false;
       _isExporting = false;
       _exportSeq++;
       _lastHandledSeq = widget.controller.latestCapturedImage?.seq ?? 0;
       widget.controller.addListener(_onControllerChanged);
-    } else if (oldWidget.autoDismissDuration != widget.autoDismissDuration &&
-        _visible &&
-        !_isExporting) {
-      _scheduleDismissTimer();
+    } else {
+      if (_isCurrentRoute) {
+        _flushDeferredEventsIfCurrent();
+      }
+      if (oldWidget.autoDismissDuration != widget.autoDismissDuration &&
+          _visible &&
+          !_isExporting) {
+        _scheduleDismissTimer();
+      }
     }
   }
 
@@ -199,11 +259,15 @@ class _CaptureNotificationOverlayState
       _lastHandledSeq = latest.seq;
       if (!_isCurrentRoute) {
         if (_isCoveredByPopupRoute()) {
+          if (_deferredEvents.isNotEmpty &&
+              _deferredEvents.last.sessionId != latest.sessionId) {
+            _deferredTruncatedSessionId = null;
+          }
           _deferredEvents.removeWhere((e) => e.record.id == latest.record.id);
           _deferredEvents.add(latest);
           if (_deferredEvents.length > _maxBurstEvents) {
             _deferredEvents.removeAt(0);
-            _truncatedBurst = true;
+            _deferredTruncatedSessionId = latest.sessionId;
           }
         }
         if (pruned) _dismiss();

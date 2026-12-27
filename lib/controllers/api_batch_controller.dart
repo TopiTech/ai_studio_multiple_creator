@@ -238,6 +238,9 @@ class ApiBatchController extends ChangeNotifier {
             var abortInvalidCost = false;
             for (final pane in roundTargets) {
               if (fitted.length >= remaining) break;
+              if (hasUnknownModelCost?.call([pane]) ?? false) {
+                continue;
+              }
               final oneCost = estimateRoundCostUsd([pane]);
               if (!oneCost.isFinite || oneCost < 0) {
                 stopReason = '推定コストの計算値が不正なため安全のため停止しました。';
@@ -246,9 +249,6 @@ class ApiBatchController extends ChangeNotifier {
               }
               if (oneCost < cheapestOneCost) {
                 cheapestOneCost = oneCost;
-              }
-              if (hasUnknownModelCost?.call([pane]) ?? false) {
-                continue;
               }
               if (runningCost + oneCost <= remainingBudget + 1e-9) {
                 fitted.add(pane);

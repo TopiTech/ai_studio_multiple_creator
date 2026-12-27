@@ -10,6 +10,7 @@ import 'services/gemini_api_service.dart';
 import 'services/library_repository.dart';
 import 'services/settings_service.dart';
 import 'services/webview_profile_manager.dart';
+import 'widgets/capture_notification_overlay.dart';
 import 'widgets/ui_helpers.dart';
 
 void _registerGlobalErrorHandlers() {
@@ -200,6 +201,8 @@ class _AiStudioMultipleCreatorAppState
   static const Duration _exitTeardownTimeout = Duration(seconds: 10);
 
   late final AppLifecycleListener _lifecycleListener;
+  final CaptureOverlayRouteObserver _captureRouteObserver =
+      CaptureOverlayRouteObserver();
   Future<void>? _onDisposeFuture;
   Future<AppExitResponse>? _exitFuture;
   bool _controllerDisposed = false;
@@ -269,7 +272,11 @@ class _AiStudioMultipleCreatorAppState
       themeMode: ThemeMode.system,
       theme: _buildAppTheme(Brightness.light, const Color(0xFF1A73E8)),
       darkTheme: _buildAppTheme(Brightness.dark, const Color(0xFF8AB4F8)),
-      home: HomeScreen(controller: widget.controller),
+      navigatorObservers: [_captureRouteObserver],
+      home: HomeScreen(
+        controller: widget.controller,
+        captureRouteObserver: _captureRouteObserver,
+      ),
     );
   }
 }

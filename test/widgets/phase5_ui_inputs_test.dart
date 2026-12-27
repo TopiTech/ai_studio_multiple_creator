@@ -123,6 +123,17 @@ void main() {
     await tester.pump();
 
     await tester.tap(find.byKey(const ValueKey('prompt_templates_button')));
+    for (var i = 0; i < 40; i++) {
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      if (find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+          find.byType(LinearProgressIndicator).evaluate().isEmpty) {
+        break;
+      }
+    }
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('現在の入力を保存'));
@@ -184,6 +195,17 @@ void main() {
     expect(requests.toSet(), {'A sunny street', 'A rainy street'});
 
     await tester.tap(find.byKey(const ValueKey('prompt_history_button')));
+    for (var i = 0; i < 40; i++) {
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      if (find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+          find.byType(LinearProgressIndicator).evaluate().isEmpty) {
+        break;
+      }
+    }
     await tester.pumpAndSettle();
     expect(find.text('A {sunny|rainy} street'), findsNWidgets(2));
     await tester.tap(find.text('挿入'));
@@ -613,6 +635,17 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('open_templates'));
+      for (var i = 0; i < 40; i++) {
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+            find.byType(LinearProgressIndicator).evaluate().isEmpty) {
+          break;
+        }
+      }
       await tester.pumpAndSettle();
       expect(find.text('Narrow Viewport Template'), findsOneWidget);
 

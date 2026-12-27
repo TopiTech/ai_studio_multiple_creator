@@ -509,7 +509,246 @@ void main() {
         expect(savedTpl.title, 'Resilient');
       },
     );
+
+    test(
+      'ISSUE-08, ISSUE-09, ISSUE-11..14: budget cheapest cost, review serialization, custom pageSize rollback, abort origin guard, and UI error sanitization',
+      () async {
+        // ISSUE-08: Unknown-cost custom model pane must not overwrite cheapestOneCost to $0.000.
+        final apiBatch = ApiBatchController();
+        addTearDown(apiBatch.dispose);
+        String? budgetNotice;
+        await apiBatch.startAutoBatch(
+          targetCountOverride: 1,
+          maxCostUsdOverride: 0.05,
+          isBroadcasting: () => false,
+          isApiMode: () => true,
+          selectedTargets: () => [0, 1],
+          validateBeforeStart: () => null,
+          estimateRoundCostUsd: (panes) =>
+              panes.fold(0.0, (sum, p) => sum + (p == 0 ? 0.10 : 0.0)),
+          hasUnknownModelCost: (panes) => panes.contains(1),
+          setGlobalNotice: (msg, {notify = true}) => budgetNotice = msg,
+          runRound: (_) async => (
+            successCount: 1,
+            estimatedCostUsd: 0.10,
+            cancelled: false,
+          ),
+        );
+        expect(budgetNotice, contains(r'$0.100'));
+        expect(budgetNotice, isNot(contains(r'$0.000')));
+
+        // ISSUE-09: Overlapping Favorite + Pick updates serialize FIFO and invoke onReviewApplied for both.
+        final reviewRepo = _OrderedReviewRepo(
+          dbPath: p.join(tempDir.path, 'rev_order.db'),
+          storageDir: Directory(p.join(tempDir.path, 'rev_imgs')),
+        );
+        addTearDown(reviewRepo.close);
+        final revSession = await reviewRepo.createSession(
+          prompt: 'review order',
+          referenceImagePaths: const [],
+          sourceMode: WorkspaceMode.api,
+          modelId: AppSettings.defaultApiModelId,
+          aspectRatio: '1:1',
+        );
+        final revImg = await reviewRepo.saveImageBytes(
+          sessionId: revSession.id,
+          paneIndex: 0,
+          bytes: valid1x1Png,
+          mimeType: 'image/png',
+          sourceMode: WorkspaceMode.api,
+          modelId: AppSettings.defaultApiModelId,
+        );
+        final appliedEvents = <String>[];
+        final libCtrl = LibraryController(
+          repository: reviewRepo,
+          onReviewApplied: (id, {status, isFavorite, note}) {
+            appliedEvents.add('fav=$isFavorite,status=${status?.name}');
+          },
+          pageSize: 12,
+        );
+        addTearDown(libCtrl.dispose);
+        await libCtrl.refreshLibrary();
+
+        final firstGate = Completer<void>();
+        reviewRepo.firstUpdateGate = firstGate;
+        final favFuture = libCtrl.updateImageReview(
+          imageId: revImg.id,
+          isFavorite: true,
+        );
+        final pickFuture = libCtrl.updateImageReview(
+          imageId: revImg.id,
+          status: ReviewStatus.picked,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(reviewRepo.reviewCalls, 1);
+        firstGate.complete();
+        await Future.wait([favFuture, pickFuture]);
+        expect(appliedEvents, ['fav=true,status=null', 'fav=null,status=picked']);
+        final updatedImg = libCtrl.sessions
+            .singleWhere((s) => s.id == revSession.id)
+            .images
+            .single;
+        expect(updatedImg.isFavorite, isTrue);
+        expect(updatedImg.status, ReviewStatus.picked);
+
+        // ISSUE-11: Custom pageSize is preserved on filter rollback before any successful refresh.
+        final failRepo = _GatedListRepo(
+          dbPath: p.join(tempDir.path, 'pagesize.db'),
+          storageDir: Directory(p.join(tempDir.path, 'ps_imgs')),
+        );
+        addTearDown(failRepo.close);
+        failRepo.failListSessions = true;
+        final psCtrl = LibraryController(repository: failRepo, pageSize: 12);
+        addTearDown(psCtrl.dispose);
+        await expectLater(
+          psCtrl.setLibraryFilters(searchQuery: 'x'),
+          throwsStateError,
+        );
+        failRepo.failListSessions = false;
+        await psCtrl.refreshLibrary();
+        expect(failRepo.lastLimit, 13);
+
+        // ISSUE-12 & ISSUE-13: Abort JS blocked on disallowed origin; updateWebPaneError sanitizes control chars.
+        final coordCtrl = WorkspaceController(
+          settingsService: SettingsService(),
+          libraryRepository: repo,
+          geminiApiService: GeminiApiService(),
+          profileManager: WebViewProfileManager(
+            supportsMultiAccountOverride: false,
+          ),
+        );
+        addTearDown(coordCtrl.dispose);
+        await coordCtrl.initialize();
+        var abortEvalCount = 0;
+        final timeoutGate = Completer<CallAsyncJavaScriptResult?>();
+        final evilUrl = 'https://evil.example.com/phish';
+        final fakeWeb = InAppWebViewController.fromPlatform(
+          platform: FakePlatformInAppWebViewController(
+            url: WebUri(evilUrl),
+            onCallAsyncJavaScript: (_) => timeoutGate.future,
+            onEvaluateJavascript: (_) async {
+              abortEvalCount++;
+              return null;
+            },
+          ),
+        );
+        coordCtrl.registerWebController(0, fakeWeb);
+        final settingsSync = coordCtrl.webView.applyRunSettingsToPane(0);
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        coordCtrl.webView.cancelPendingSettingsSync();
+        timeoutGate.complete(null);
+        await settingsSync;
+        expect(abortEvalCount, 0);
+
+        coordCtrl.updateWebPaneError(0, 'bad\u202Eline\nsecond');
+        expect(
+          coordCtrl.paneStates[0].lastStatusMessage,
+          isNot(contains('\u202E')),
+        );
+        expect(
+          coordCtrl.paneStates[0].lastStatusMessage,
+          isNot(contains('\n')),
+        );
+
+        // ISSUE-14: HeadlessBatchController redacts FileSystemException path in global notice.
+        final hbc = HeadlessBatchController();
+        addTearDown(hbc.dispose);
+        String? hbcNotice;
+        await hbc.startAutoBatch(
+          prompt: 'test',
+          targetCount: 1,
+          isBroadcasting: () => false,
+          isHeadlessActive: () => true,
+          isWebViewImageMode: () => true,
+          currentSettings: () => coordCtrl.settings,
+          currentReferenceImages: () => const [
+            ReferenceImageItem(
+              filePath: r'C:\Users\secret_user\hidden\ref.png',
+              fileName: 'ref.png',
+              mimeType: 'image/png',
+            ),
+          ],
+          selectedVisiblePaneIndices: () => const [0],
+          pendingSettingsMutation: () => null,
+          setGlobalNotice: (msg, {notify = true}) => hbcNotice = msg,
+          refreshLibrary: () async {},
+          webAdapter: coordCtrl.webView.createHeadlessBatchAdapter(),
+        );
+        expect(hbcNotice, isNotNull);
+        expect(hbcNotice, isNot(contains('secret_user')));
+      },
+    );
   });
+}
+
+class _OrderedReviewRepo extends LibraryRepository {
+  _OrderedReviewRepo({
+    required String dbPath,
+    required Directory storageDir,
+  }) : super(databasePathOverride: dbPath, storageDirOverride: storageDir);
+
+  Completer<void>? firstUpdateGate;
+  int reviewCalls = 0;
+
+  @override
+  Future<int> updateImageReview({
+    required String imageId,
+    ReviewStatus? status,
+    bool? isFavorite,
+    String? note,
+  }) async {
+    final callNo = ++reviewCalls;
+    if (callNo == 1 && firstUpdateGate != null) {
+      await firstUpdateGate!.future;
+    }
+    return super.updateImageReview(
+      imageId: imageId,
+      status: status,
+      isFavorite: isFavorite,
+      note: note,
+    );
+  }
+}
+
+class _GatedListRepo extends LibraryRepository {
+  _GatedListRepo({
+    required String dbPath,
+    required Directory storageDir,
+  }) : super(databasePathOverride: dbPath, storageDirOverride: storageDir);
+
+  Completer<void>? listGate;
+  bool failListSessions = false;
+  int listSessionsCalls = 0;
+  int? lastLimit;
+
+  @override
+  Future<List<GenerationSession>> listSessions({
+    String searchQuery = '',
+    WorkspaceMode? modeFilter,
+    ReviewStatus? statusFilter,
+    bool favoritesOnly = false,
+    bool onlyWithImages = false,
+    int? limit,
+    int? offset,
+  }) async {
+    listSessionsCalls++;
+    lastLimit = limit;
+    if (listGate != null) {
+      await listGate!.future;
+    }
+    if (failListSessions) {
+      throw StateError('simulated listSessions failure');
+    }
+    return super.listSessions(
+      searchQuery: searchQuery,
+      modeFilter: modeFilter,
+      statusFilter: statusFilter,
+      favoritesOnly: favoritesOnly,
+      onlyWithImages: onlyWithImages,
+      limit: limit,
+      offset: offset,
+    );
+  }
 }
 
 class _FailReloadTemplateRepo extends LibraryRepository {

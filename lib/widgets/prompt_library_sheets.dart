@@ -519,7 +519,14 @@ class _PromptTemplatesSheetState extends State<_PromptTemplatesSheet> {
                         ],
                       ),
                     ),
-                    if (filtered.isEmpty)
+                    if (_isRefreshing && filtered.isEmpty)
+                      const SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(vertical: 28),
+                          child: Center(child: CircularProgressIndicator()),
+                        ),
+                      )
+                    else if (filtered.isEmpty)
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.symmetric(vertical: 28),
@@ -536,7 +543,11 @@ class _PromptTemplatesSheetState extends State<_PromptTemplatesSheet> {
                           ),
                         ),
                       )
-                    else
+                    else ...[
+                      if (_isRefreshing)
+                        const SliverToBoxAdapter(
+                          child: LinearProgressIndicator(minHeight: 2),
+                        ),
                       SliverList.separated(
                         itemCount: filtered.length,
                         separatorBuilder: (_, _) => const Divider(height: 1),
@@ -665,6 +676,7 @@ class _PromptTemplatesSheetState extends State<_PromptTemplatesSheet> {
                           );
                         },
                       ),
+                    ],
                   ],
                 ),
               ),
@@ -924,7 +936,14 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
                         ],
                       ),
                     ),
-                    if (entries.isEmpty)
+                    if (_isRefreshing && entries.isEmpty)
+                      const SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(vertical: 28),
+                          child: Center(child: CircularProgressIndicator()),
+                        ),
+                      )
+                    else if (entries.isEmpty)
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.symmetric(vertical: 28),
@@ -938,7 +957,11 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
                           ),
                         ),
                       )
-                    else
+                    else ...[
+                      if (_isRefreshing)
+                        const SliverToBoxAdapter(
+                          child: LinearProgressIndicator(minHeight: 2),
+                        ),
                       SliverList.separated(
                         itemCount: entries.length,
                         separatorBuilder: (_, _) => const Divider(height: 1),
@@ -1006,6 +1029,7 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
                           );
                         },
                       ),
+                    ],
                   ],
                 ),
               ),

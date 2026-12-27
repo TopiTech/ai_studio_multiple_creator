@@ -350,7 +350,9 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                               : null,
                         ),
                         onPressed:
-                            (isBusy || controller.isAnyBatchOrBroadcastRunning)
+                            (controller.hasActiveApiGeneration ||
+                                controller.isAnyBatchOrBroadcastRunning ||
+                                controller.isSyncingWebviewSettings)
                             ? null
                             : () => safeUnawaited(
                                 showPaneOverrideDialog(

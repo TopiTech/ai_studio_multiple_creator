@@ -270,7 +270,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     return PopupMenuButton<String>(
       key: const ValueKey('workspace_latest_download_menu'),
       enabled: !_isExporting,
-      tooltip: '最新画像をダウンロード',
+      tooltip: '最新画像をダウンロード (${latest.images.length}枚)',
       onSelected: (value) async {
         final targetController = widget.controller;
         if (!mounted || !identical(targetController, ctrl)) return;
@@ -370,23 +370,25 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     )
                   : const Icon(Icons.download_outlined, size: 19),
             )
-          : Focus(
-              canRequestFocus: false,
-              descendantsAreFocusable: false,
-              child: IgnorePointer(
-                child: OutlinedButton.icon(
-                  onPressed: _isExporting ? null : () {},
-                  icon: _isExporting
-                      ? const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.download_outlined, size: 15),
-                  label: Text('保存 (${latest.images.length})'),
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          : ExcludeSemantics(
+              child: Focus(
+                canRequestFocus: false,
+                descendantsAreFocusable: false,
+                child: IgnorePointer(
+                  child: OutlinedButton.icon(
+                    onPressed: _isExporting ? null : () {},
+                    icon: _isExporting
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.download_outlined, size: 15),
+                    label: Text('保存 (${latest.images.length})'),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                   ),
                 ),
               ),
@@ -1329,7 +1331,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
     return PopupMenuButton<String>(
       enabled: !isAccountMenuBusy,
-      tooltip: includePaneReset ? 'アカウント・画面操作' : 'アカウントログイン・ログアウト管理',
+      tooltip: includePaneReset
+          ? (isMultiAccount ? 'アカウント・画面操作 ($accountCount)' : 'アカウント・画面操作')
+          : (isMultiAccount
+              ? 'アカウントログイン・ログアウト管理 ($accountCount)'
+              : 'アカウントログイン・ログアウト管理'),
       onSelected: (value) {
         final Future<void> Function() action;
         if (value == 'reset_all') {
@@ -1412,22 +1418,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           ),
         ],
       ],
-      child: Focus(
-        canRequestFocus: false,
-        descendantsAreFocusable: false,
-        child: IgnorePointer(
-          child: OutlinedButton.icon(
-            onPressed: isAccountMenuBusy ? null : () {},
-            icon: Icon(
-              isMultiAccount
-                  ? Icons.people_outline
-                  : Icons.manage_accounts_outlined,
-              size: 15,
-            ),
-            label: Text(isMultiAccount ? 'アカウント ($accountCount)' : 'アカウント'),
-            style: OutlinedButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      child: ExcludeSemantics(
+        child: Focus(
+          canRequestFocus: false,
+          descendantsAreFocusable: false,
+          child: IgnorePointer(
+            child: OutlinedButton.icon(
+              onPressed: isAccountMenuBusy ? null : () {},
+              icon: Icon(
+                isMultiAccount
+                    ? Icons.people_outline
+                    : Icons.manage_accounts_outlined,
+                size: 15,
+              ),
+              label: Text(isMultiAccount ? 'アカウント ($accountCount)' : 'アカウント'),
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
             ),
           ),
         ),

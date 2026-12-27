@@ -51,6 +51,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   bool _isAutoLoadingMore = false;
   late String _lastObservedSearchQuery;
   late String _lastScheduledSearchQuery;
+  int _filterActionSeq = 0;
   bool _wasSearchComposing = false;
 
   @override
@@ -214,6 +215,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     String value,
   ) async {
     _resetLoadMoreFailure();
+    final seq = ++_filterActionSeq;
     final prevQuery = _lastObservedSearchQuery;
     final prevScheduled = _lastScheduledSearchQuery;
     _lastObservedSearchQuery = value;
@@ -223,7 +225,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       () => targetController.setLibraryFilters(searchQuery: value),
       errorPrefix: '検索の実行に失敗しました',
     );
-    if (!ok && mounted && identical(widget.controller, targetController)) {
+    if (!ok &&
+        seq == _filterActionSeq &&
+        mounted &&
+        identical(widget.controller, targetController)) {
       _lastObservedSearchQuery = prevQuery;
       _lastScheduledSearchQuery = prevScheduled;
     }
@@ -273,21 +278,53 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
+  Future<void> _applyFilterAction(
+    WorkspaceController targetController,
+    Future<void> Function() action, {
+    String? nextSearchQuery,
+    bool updateSearchState = false,
+    String errorPrefix = 'フィルタ更新に失敗しました',
+  }) async {
+    final seq = ++_filterActionSeq;
+    final prevQuery = _lastObservedSearchQuery;
+    final prevScheduled = _lastScheduledSearchQuery;
+    if (updateSearchState && nextSearchQuery != null) {
+      _lastObservedSearchQuery = nextSearchQuery;
+      _lastScheduledSearchQuery = nextSearchQuery;
+    }
+    final ok = await runGuardedUiAction(
+      context,
+      action,
+      errorPrefix: errorPrefix,
+    );
+    if (!ok &&
+        seq == _filterActionSeq &&
+        updateSearchState &&
+        mounted &&
+        identical(widget.controller, targetController)) {
+      _lastObservedSearchQuery = prevQuery;
+      _lastScheduledSearchQuery = prevScheduled;
+    }
+  }
+
   void _clearAllFilters() {
     _searchDebounce?.cancel();
     _searchController.clear();
-    _lastObservedSearchQuery = '';
-    _lastScheduledSearchQuery = '';
     _resetLoadMoreFailure();
-    runGuardedUiAction(
-      context,
-      () => widget.controller.setLibraryFilters(
-        searchQuery: '',
-        clearModeFilter: true,
-        clearStatusFilter: true,
-        favoritesOnly: false,
+    final targetController = widget.controller;
+    safeUnawaited(
+      _applyFilterAction(
+        targetController,
+        () => targetController.setLibraryFilters(
+          searchQuery: '',
+          clearModeFilter: true,
+          clearStatusFilter: true,
+          favoritesOnly: false,
+        ),
+        nextSearchQuery: '',
+        updateSearchState: true,
+        errorPrefix: 'フィルタ解除に失敗しました',
       ),
-      errorPrefix: 'フィルタ解除に失敗しました',
     );
   }
 
@@ -638,13 +675,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       onPressed: () {
                         _searchDebounce?.cancel();
                         _searchController.clear();
-                        _lastObservedSearchQuery = '';
-                        _lastScheduledSearchQuery = '';
                         _resetLoadMoreFailure();
-                        runGuardedUiAction(
-                          context,
-                          () => ctrl.setLibraryFilters(searchQuery: ''),
-                          errorPrefix: '検索解除に失敗しました',
+                        safeUnawaited(
+                          _applyFilterAction(
+                            ctrl,
+                            () => ctrl.setLibraryFilters(searchQuery: ''),
+                            nextSearchQuery: '',
+                            updateSearchState: true,
+                            errorPrefix: '検索解除に失敗しました',
+                          ),
                         );
                       },
                     )
@@ -860,17 +899,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 ? null
                                 : _searchController.text;
                             _searchDebounce?.cancel();
-                            if (pendingQuery != null) {
-                              _lastObservedSearchQuery = pendingQuery;
-                              _lastScheduledSearchQuery = pendingQuery;
-                            }
-                            runGuardedUiAction(
-                              context,
-                              () => ctrl.setLibraryFilters(
-                                searchQuery: pendingQuery,
-                                clearModeFilter: true,
+                            safeUnawaited(
+                              _applyFilterAction(
+                                ctrl,
+                                () => ctrl.setLibraryFilters(
+                                  searchQuery: pendingQuery,
+                                  clearModeFilter: true,
+                                ),
+                                nextSearchQuery: pendingQuery,
+                                updateSearchState: pendingQuery != null,
                               ),
-                              errorPrefix: 'フィルタ更新に失敗しました',
                             );
                           },
                         ),
@@ -890,17 +928,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 ? null
                                 : _searchController.text;
                             _searchDebounce?.cancel();
-                            if (pendingQuery != null) {
-                              _lastObservedSearchQuery = pendingQuery;
-                              _lastScheduledSearchQuery = pendingQuery;
-                            }
-                            runGuardedUiAction(
-                              context,
-                              () => ctrl.setLibraryFilters(
-                                searchQuery: pendingQuery,
-                                modeFilter: WorkspaceMode.webview,
+                            safeUnawaited(
+                              _applyFilterAction(
+                                ctrl,
+                                () => ctrl.setLibraryFilters(
+                                  searchQuery: pendingQuery,
+                                  modeFilter: WorkspaceMode.webview,
+                                ),
+                                nextSearchQuery: pendingQuery,
+                                updateSearchState: pendingQuery != null,
                               ),
-                              errorPrefix: 'フィルタ更新に失敗しました',
                             );
                           },
                         ),
@@ -918,17 +955,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 ? null
                                 : _searchController.text;
                             _searchDebounce?.cancel();
-                            if (pendingQuery != null) {
-                              _lastObservedSearchQuery = pendingQuery;
-                              _lastScheduledSearchQuery = pendingQuery;
-                            }
-                            runGuardedUiAction(
-                              context,
-                              () => ctrl.setLibraryFilters(
-                                searchQuery: pendingQuery,
-                                modeFilter: WorkspaceMode.api,
+                            safeUnawaited(
+                              _applyFilterAction(
+                                ctrl,
+                                () => ctrl.setLibraryFilters(
+                                  searchQuery: pendingQuery,
+                                  modeFilter: WorkspaceMode.api,
+                                ),
+                                nextSearchQuery: pendingQuery,
+                                updateSearchState: pendingQuery != null,
                               ),
-                              errorPrefix: 'フィルタ更新に失敗しました',
                             );
                           },
                         ),
@@ -944,20 +980,19 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 ? null
                                 : _searchController.text;
                             _searchDebounce?.cancel();
-                            if (pendingQuery != null) {
-                              _lastObservedSearchQuery = pendingQuery;
-                              _lastScheduledSearchQuery = pendingQuery;
-                            }
-                            runGuardedUiAction(
-                              context,
-                              () => ctrl.setLibraryFilters(
-                                searchQuery: pendingQuery,
-                                statusFilter: selected
-                                    ? ReviewStatus.picked
-                                    : null,
-                                clearStatusFilter: !selected,
+                            safeUnawaited(
+                              _applyFilterAction(
+                                ctrl,
+                                () => ctrl.setLibraryFilters(
+                                  searchQuery: pendingQuery,
+                                  statusFilter: selected
+                                      ? ReviewStatus.picked
+                                      : null,
+                                  clearStatusFilter: !selected,
+                                ),
+                                nextSearchQuery: pendingQuery,
+                                updateSearchState: pendingQuery != null,
                               ),
-                              errorPrefix: 'フィルタ更新に失敗しました',
                             );
                           },
                         ),
@@ -973,17 +1008,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 ? null
                                 : _searchController.text;
                             _searchDebounce?.cancel();
-                            if (pendingQuery != null) {
-                              _lastObservedSearchQuery = pendingQuery;
-                              _lastScheduledSearchQuery = pendingQuery;
-                            }
-                            runGuardedUiAction(
-                              context,
-                              () => ctrl.setLibraryFilters(
-                                searchQuery: pendingQuery,
-                                favoritesOnly: selected,
+                            safeUnawaited(
+                              _applyFilterAction(
+                                ctrl,
+                                () => ctrl.setLibraryFilters(
+                                  searchQuery: pendingQuery,
+                                  favoritesOnly: selected,
+                                ),
+                                nextSearchQuery: pendingQuery,
+                                updateSearchState: pendingQuery != null,
                               ),
-                              errorPrefix: 'フィルタ更新に失敗しました',
                             );
                           },
                         ),

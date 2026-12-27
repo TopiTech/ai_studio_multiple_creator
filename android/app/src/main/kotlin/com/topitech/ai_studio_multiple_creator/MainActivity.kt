@@ -12,7 +12,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.util.concurrent.ConcurrentHashMap
+import java.util.LinkedHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -40,9 +40,47 @@ class MainActivity : FlutterActivity() {
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val deleteExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val isEngineAttached = AtomicBoolean(false)
-    private val cancelledWrites = ConcurrentHashMap<String, AtomicBoolean>()
-    private val cancelledWriteOrder = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val cancelledWritesLock = Any()
+    private val cancelledWrites = LinkedHashMap<String, AtomicBoolean>()
     private var safExportChannel: MethodChannel? = null
+
+    private fun markWriteCancelled(requestId: String) {
+        synchronized(cancelledWritesLock) {
+            val existing = cancelledWrites[requestId]
+            if (existing != null) {
+                existing.set(true)
+            } else {
+                cancelledWrites[requestId] = AtomicBoolean(true)
+                if (cancelledWrites.size > MAX_CANCELLED_WRITES) {
+                    val iter = cancelledWrites.entries.iterator()
+                    while (iter.hasNext() && cancelledWrites.size > MAX_CANCELLED_WRITES) {
+                        if (iter.next().value.get()) {
+                            iter.remove()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun getOrCreateWriteCancelFlag(requestId: String): AtomicBoolean {
+        synchronized(cancelledWritesLock) {
+            return cancelledWrites.getOrPut(requestId) { AtomicBoolean(false) }
+        }
+    }
+
+    private fun removeWriteCancelFlag(requestId: String) {
+        synchronized(cancelledWritesLock) {
+            cancelledWrites.remove(requestId)
+        }
+    }
+
+    private fun cancelAndClearAllWrites() {
+        synchronized(cancelledWritesLock) {
+            cancelledWrites.values.forEach { it.set(true) }
+            cancelledWrites.clear()
+        }
+    }
 
     private fun safeArgsMap(raw: Any?): Map<*, *>? = raw as? Map<*, *>
 
@@ -75,17 +113,7 @@ class MainActivity : FlutterActivity() {
                         result.error("INVALID_ARGS", "Invalid requestId", null)
                         return@setMethodCallHandler
                     }
-                    val inserted = AtomicBoolean(true)
-                    val existing = cancelledWrites.putIfAbsent(requestId, inserted)
-                    if (existing != null) {
-                        existing.set(true)
-                    } else {
-                        cancelledWriteOrder.add(requestId)
-                        while (cancelledWrites.size > MAX_CANCELLED_WRITES) {
-                            val oldest = cancelledWriteOrder.poll() ?: break
-                            cancelledWrites.remove(oldest)
-                        }
-                    }
+                    markWriteCancelled(requestId)
                     result.success(true)
                     return@setMethodCallHandler
                 }
@@ -176,7 +204,7 @@ class MainActivity : FlutterActivity() {
                     invalidPayload
                 ) {
                     if (requestId != null) {
-                        cancelledWrites.remove(requestId)
+                        removeWriteCancelFlag(requestId)
                     }
                     result.error(
                         "INVALID_ARGS",
@@ -187,15 +215,13 @@ class MainActivity : FlutterActivity() {
                 }
 
                 val safeFileName = rawFileName
-                val cancelFlag = requestId?.let {
-                    cancelledWrites.computeIfAbsent(it) { AtomicBoolean(false) }
-                }
+                val cancelFlag = requestId?.let { getOrCreateWriteCancelFlag(it) }
 
                 try {
                     ioExecutor.execute {
                         if (isWriteCancelled(cancelFlag)) {
                             if (requestId != null) {
-                                cancelledWrites.remove(requestId)
+                                removeWriteCancelFlag(requestId)
                             }
                             runOnUiThread {
                                 if (isEngineAttached.get() && !isDestroyed) {
@@ -299,13 +325,13 @@ class MainActivity : FlutterActivity() {
                             }
                         } finally {
                             if (requestId != null) {
-                                cancelledWrites.remove(requestId)
+                                removeWriteCancelFlag(requestId)
                             }
                         }
                     }
                 } catch (e: RejectedExecutionException) {
                     if (requestId != null) {
-                        cancelledWrites.remove(requestId)
+                        removeWriteCancelFlag(requestId)
                     }
                     result.error(
                         "SAF_EXECUTOR_SHUTDOWN",
@@ -376,8 +402,7 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         isEngineAttached.set(false)
-        cancelledWrites.values.forEach { it.set(true) }
-        cancelledWrites.clear()
+        cancelAndClearAllWrites()
         safExportChannel?.setMethodCallHandler(null)
         safExportChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -385,8 +410,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         isEngineAttached.set(false)
-        cancelledWrites.values.forEach { it.set(true) }
-        cancelledWrites.clear()
+        cancelAndClearAllWrites()
         ioExecutor.shutdownNow()
         deleteExecutor.shutdownNow()
         super.onDestroy()

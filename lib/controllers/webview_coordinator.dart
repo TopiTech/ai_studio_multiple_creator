@@ -516,35 +516,84 @@ class WebViewCoordinator extends ChangeNotifier {
     }
   }
 
-  void _abortRunSettingsBestEffort(
+  Future<void> _abortRunSettingsBestEffort(
     int paneIndex,
     InAppWebViewController? controller,
     int settingsEpoch,
-  ) {
-    if (_isDisposed || controller == null) return;
-    safeUnawaited(
-      controller
-          .evaluateJavascript(
-            source:
-                '(() => {'
-                'if (typeof window.__aiStudioMultiAbortRunSettings !== "function") {'
-                '  window.__aiStudioMultiAbortRunSettings = (epoch) => {'
-                '    if (typeof epoch !== "number") return;'
-                '    if (!(window.__aiStudioAbortedRunSettingsEpochs instanceof Set)) {'
-                '      window.__aiStudioAbortedRunSettingsEpochs = new Set();'
-                '    }'
-                '    window.__aiStudioAbortedRunSettingsEpochs.add(epoch);'
-                '    if (typeof window.__aiStudioRunSettingsEpoch !== "number" || epoch > window.__aiStudioRunSettingsEpoch) {'
-                '      window.__aiStudioRunSettingsEpoch = epoch;'
-                '    }'
-                '  };'
-                '}'
-                'window.__aiStudioMultiAbortRunSettings($settingsEpoch);'
-                '})();',
-          )
-          .timeout(const Duration(seconds: 3))
-          .then<void>((_) {}, onError: (Object _) {}),
-    );
+  ) async {
+    if (_isDisposed ||
+        controller == null ||
+        !isValidPaneIndex(paneIndex) ||
+        !identical(_webControllers[paneIndex], controller)) {
+      return;
+    }
+    if (await checkPaneOriginRejection(paneIndex, controller) != null) {
+      return;
+    }
+    if (_isDisposed || !identical(_webControllers[paneIndex], controller)) {
+      return;
+    }
+    await controller
+        .evaluateJavascript(
+          source:
+              '(() => {'
+              'if (typeof window.__aiStudioMultiAbortRunSettings !== "function") {'
+              '  window.__aiStudioMultiAbortRunSettings = (epoch) => {'
+              '    if (typeof epoch !== "number") return;'
+              '    if (!(window.__aiStudioAbortedRunSettingsEpochs instanceof Set)) {'
+              '      window.__aiStudioAbortedRunSettingsEpochs = new Set();'
+              '    }'
+              '    window.__aiStudioAbortedRunSettingsEpochs.add(epoch);'
+              '    if (typeof window.__aiStudioRunSettingsEpoch !== "number" || epoch > window.__aiStudioRunSettingsEpoch) {'
+              '      window.__aiStudioRunSettingsEpoch = epoch;'
+              '    }'
+              '  };'
+              '}'
+              'window.__aiStudioMultiAbortRunSettings($settingsEpoch);'
+              '})();',
+        )
+        .timeout(const Duration(seconds: 3))
+        .then<void>((_) {}, onError: (Object _) {});
+  }
+
+  Future<void> _abortBroadcastBestEffort(
+    int paneIndex,
+    InAppWebViewController? controller,
+    int submitEpoch,
+  ) async {
+    if (_isDisposed ||
+        controller == null ||
+        !isValidPaneIndex(paneIndex) ||
+        !identical(_webControllers[paneIndex], controller)) {
+      return;
+    }
+    if (await checkPaneOriginRejection(paneIndex, controller) != null) {
+      return;
+    }
+    if (_isDisposed || !identical(_webControllers[paneIndex], controller)) {
+      return;
+    }
+    await controller
+        .evaluateJavascript(
+          source:
+              '(() => {'
+              'if (typeof window.__aiStudioMultiAbortBroadcast !== "function") {'
+              '  window.__aiStudioMultiAbortBroadcast = (epoch) => {'
+              '    if (typeof epoch !== "number") return;'
+              '    if (!(window.__aiStudioMultiAbortedEpochs instanceof Set)) {'
+              '      window.__aiStudioMultiAbortedEpochs = new Set();'
+              '    }'
+              '    window.__aiStudioMultiAbortedEpochs.add(epoch);'
+              '    if (typeof window.__aiStudioMultiBroadcastEpoch !== "number" || epoch > window.__aiStudioMultiBroadcastEpoch) {'
+              '      window.__aiStudioMultiBroadcastEpoch = epoch;'
+              '    }'
+              '  };'
+              '}'
+              'window.__aiStudioMultiAbortBroadcast($submitEpoch);'
+              '})();',
+        )
+        .timeout(const Duration(seconds: 5))
+        .then<void>((_) {}, onError: (Object _) {});
   }
 
   void cancelPendingSettingsSync() {
@@ -555,7 +604,7 @@ class WebViewCoordinator extends ChangeNotifier {
       _pendingRunSettingsSyncOnLoad[i] = false;
       final ctrl = _webControllers[i];
       if (ctrl != null && _paneRunSettingsQueues[i] != null) {
-        _abortRunSettingsBestEffort(i, ctrl, abortedEpoch);
+        safeUnawaited(_abortRunSettingsBestEffort(i, ctrl, abortedEpoch));
       }
     }
     if (_isSyncingSettings) {
@@ -1089,9 +1138,10 @@ class WebViewCoordinator extends ChangeNotifier {
       return;
     }
     final current = _paneStates[paneIndex];
+    final safeDesc = sanitizeTextForDisplay(description, maxLength: 200);
     final nextStatus = current.isApiGenerating
         ? current.lastStatusMessage
-        : '読み込みエラー: $description';
+        : '読み込みエラー: $safeDesc';
     if (!current.isWebLoading && current.lastStatusMessage == nextStatus) {
       return;
     }
@@ -2336,7 +2386,8 @@ class WebViewCoordinator extends ChangeNotifier {
       if (asyncResult?.error != null) {
         if (!silent) {
           _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-            lastStatusMessage: '設定同期エラー: ${asyncResult!.error}',
+            lastStatusMessage:
+                '設定同期エラー: ${sanitizeTextForDisplay(asyncResult!.error.toString(), maxLength: 200)}',
           );
           _safeNotifyListeners();
         }
@@ -2357,7 +2408,8 @@ class WebViewCoordinator extends ChangeNotifier {
       if (report['error'] != null) {
         if (!silent) {
           _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-            lastStatusMessage: '設定同期エラー: ${report['error']}',
+            lastStatusMessage:
+                '設定同期エラー: ${sanitizeTextForDisplay(report['error'].toString(), maxLength: 200)}',
           );
           _safeNotifyListeners();
         }
@@ -2397,7 +2449,7 @@ class WebViewCoordinator extends ChangeNotifier {
       return success;
     } catch (e) {
       if (e is TimeoutException) {
-        _abortRunSettingsBestEffort(paneIndex, controller, seq);
+        safeUnawaited(_abortRunSettingsBestEffort(paneIndex, controller, seq));
       }
       if (_isDisposed ||
           _isBroadcasting() ||
@@ -2767,28 +2819,8 @@ class WebViewCoordinator extends ChangeNotifier {
                 )
                 .timeout(const Duration(seconds: 30));
           } on TimeoutException {
-            unawaited(
-              controller
-                  .evaluateJavascript(
-                    source:
-                        '(() => {'
-                        'if (typeof window.__aiStudioMultiAbortBroadcast !== "function") {'
-                        '  window.__aiStudioMultiAbortBroadcast = (epoch) => {'
-                        '    if (typeof epoch !== "number") return;'
-                        '    if (!(window.__aiStudioMultiAbortedEpochs instanceof Set)) {'
-                        '      window.__aiStudioMultiAbortedEpochs = new Set();'
-                        '    }'
-                        '    window.__aiStudioMultiAbortedEpochs.add(epoch);'
-                        '    if (typeof window.__aiStudioMultiBroadcastEpoch !== "number" || epoch > window.__aiStudioMultiBroadcastEpoch) {'
-                        '      window.__aiStudioMultiBroadcastEpoch = epoch;'
-                        '    }'
-                        '  };'
-                        '}'
-                        'window.__aiStudioMultiAbortBroadcast($submitEpoch);'
-                        '})();',
-                  )
-                  .timeout(const Duration(seconds: 5))
-                  .then((_) {}, onError: (_) {}),
+            safeUnawaited(
+              _abortBroadcastBestEffort(paneIndex, controller, submitEpoch),
             );
             rethrow;
           }
@@ -2799,7 +2831,8 @@ class WebViewCoordinator extends ChangeNotifier {
           if (asyncResult?.error != null) {
             failedCount++;
             _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-              lastStatusMessage: '注入エラー: ${asyncResult!.error}',
+              lastStatusMessage:
+                  '注入エラー: ${sanitizeTextForDisplay(asyncResult!.error.toString(), maxLength: 200)}',
             );
             _safeNotifyListeners();
             return;
@@ -2815,7 +2848,8 @@ class WebViewCoordinator extends ChangeNotifier {
             }
             if (parsed['error'] != null) {
               failedCount++;
-              statusMsg = '注入エラー: ${parsed['error']}';
+              statusMsg =
+                  '注入エラー: ${sanitizeTextForDisplay(parsed['error'].toString(), maxLength: 200)}';
             } else {
               final submitted = parsed['submitted'] == true;
               final filesInjected = (parsed['filesInjected'] as num?)?.toInt() ?? 0;
@@ -2830,7 +2864,10 @@ class WebViewCoordinator extends ChangeNotifier {
                       filesInjected < refsSnapshot.length);
               if (autoSubmit && !submitted) {
                 unsubmittedCount++;
-                final detail = parsed['submitDetail']?.toString();
+                final rawDetail = parsed['submitDetail']?.toString();
+                final detail = rawDetail == null
+                    ? null
+                    : sanitizeTextForDisplay(rawDetail, maxLength: 200);
                 statusMsg = isRateLimited
                     ? 'レート制限検知 / 未送信'
                     : ((detail != null && detail.isNotEmpty)

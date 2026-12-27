@@ -569,7 +569,12 @@ class SelectorConfig {
           raw
               .whereType<String>()
               .map((e) => e.trim())
-              .where((e) => e.isNotEmpty && e.length <= maxSelectorLength)
+              .where(
+                (e) =>
+                    e.isNotEmpty &&
+                    e.length <= maxSelectorLength &&
+                    !_selectorControlChars.hasMatch(e),
+              )
               .take(maxSelectorsPerList),
         );
         if (items.isNotEmpty || allowEmpty) return items;
@@ -929,6 +934,8 @@ class AppSettings {
     if (scheme != 'https' && scheme != 'http') return null;
     if (uri.userInfo.isNotEmpty ||
         uri.authority.contains('@') ||
+        uri.host.isEmpty ||
+        canonicalHost(uri.host).isEmpty ||
         uri.host.contains('%')) {
       return null;
     }

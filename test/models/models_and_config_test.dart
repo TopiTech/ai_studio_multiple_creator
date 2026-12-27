@@ -1343,5 +1343,58 @@ void main() {
         lessThanOrEqualTo(PromptVariationUtils.maxAllowedCombinations),
       );
     });
+
+    test('ISSUE-01..03: extensionless octet-stream MIME detection, SelectorConfig control chars, and hostless URIs', () async {
+      // ISSUE-01: extensionless file with generic non-image/ MIME resolves to detected MIME.
+      final extlessJpeg = File(p.join(tempDir.path, 'saf_blob_jpeg'))
+        ..writeAsBytesSync(valid1x1JpegBytes);
+      final extlessWebp = File(p.join(tempDir.path, 'saf_blob_webp'))
+        ..writeAsBytesSync(valid1x1WebpBytes);
+      final validated = await ReferenceImageItem.readValidatedList(
+        [
+          ReferenceImageItem(
+            filePath: extlessJpeg.path,
+            fileName: 'saf_blob_jpeg',
+            mimeType: 'application/octet-stream',
+          ),
+          ReferenceImageItem(
+            filePath: extlessWebp.path,
+            fileName: 'saf_blob_webp',
+            mimeType: 'application/octet-stream',
+          ),
+        ],
+        maxSingleBytes: 1024 * 1024,
+        maxTotalBytes: 2 * 1024 * 1024,
+        singleLimitLabel: '1MB',
+        totalLimitLabel: '2MB',
+      );
+      expect(validated.map((e) => e.mimeType), ['image/jpeg', 'image/webp']);
+
+      // ISSUE-02: SelectorConfig.fromJson strips control characters consistently with tryParseStrictJson.
+      final parsedSelectors = SelectorConfig.fromJson(const {
+        'promptInputSelectors': ['textarea\x00evil', 'div\nline', 'div.valid'],
+      });
+      expect(parsedSelectors.promptInputSelectors, ['div.valid']);
+
+      final allBadSelectors = SelectorConfig.fromJson(const {
+        'promptInputSelectors': ['textarea\x00evil', 'div\rbad'],
+      });
+      expect(
+        allBadSelectors.promptInputSelectors,
+        SelectorConfig.defaults.promptInputSelectors,
+      );
+
+      // ISSUE-03: tryParseStrictHttpOrHttpsUri rejects hostless / empty-canonical-host URLs.
+      expect(AppSettings.tryParseStrictHttpOrHttpsUri('https://'), isNull);
+      expect(AppSettings.tryParseStrictHttpOrHttpsUri('https:///path'), isNull);
+      expect(AppSettings.tryParseStrictHttpOrHttpsUri('https://.../'), isNull);
+      expect(AppSettings.tryParseStrictHttpOrHttpsUri('http://./path'), isNull);
+      expect(
+        AppSettings.tryParseStrictHttpOrHttpsUri(
+          'https://aistudio.google.com/prompts/new_chat',
+        ),
+        isNotNull,
+      );
+    });
   });
 }

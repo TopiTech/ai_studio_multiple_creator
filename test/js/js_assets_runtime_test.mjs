@@ -2273,3 +2273,63 @@ test('17. Batch 2b regressions: img.src swap drop, non-writable nonce setter, st
     assert.equal(report.results.resolution.status, 'already_set');
   }
 });
+
+test('18. ISSUE-05 & ISSUE-06: click_uploading preserves submit timestamp/baseline; pre-submit exception preserves prior submit timestamp', async () => {
+  // ISSUE-05: click_uploading must not clear __aiStudioMultiLastSubmitAt or restore baseline.
+  {
+    const h = createHarness();
+    const form = h.el('form');
+    const prompt = h.el('textarea', { class: 'prompt' });
+    const spinner = h.el('mat-progress-spinner', { role: 'progressbar' });
+    const btn = h.el('button', { class: 'run-button' }, ['Run']);
+    const existingImg = h.el('img', {
+      src: 'https://cdn.example.com/old.png',
+      complete: true,
+      naturalWidth: 512,
+      naturalHeight: 512,
+    });
+    h.document.body.appendChild(existingImg);
+    form.appendChild(prompt);
+    form.appendChild(btn);
+    form.appendChild(spinner);
+    h.document.body.appendChild(form);
+
+    h.window.__aiStudioMultiBaselineSrcs = new Set();
+    h.window.__aiStudioMultiLastSubmitAt = null;
+
+    const promise = h.context.aiStudioBroadcast({
+      prompt: 'with upload',
+      autoSubmit: true,
+      selectors: DEFAULT_SELECTORS,
+    });
+    const report = JSON.parse(await h.timers.runUntilSettled(promise));
+    assert.equal(report.submitted, false);
+    assert.equal(report.submitMethod, 'click_uploading');
+    assert.equal(typeof h.window.__aiStudioMultiLastSubmitAt, 'number');
+    assert.ok(h.window.__aiStudioMultiBaselineSrcs.size > 0);
+  }
+
+  // ISSUE-06: Exception before markGenerationAwaiting() must preserve an earlier in-flight submit timestamp.
+  {
+    const h = createHarness();
+    const prevSubmitAt = 1234567890;
+    h.window.__aiStudioMultiLastSubmitAt = prevSubmitAt;
+    h.context.atob = () => {
+      throw new Error('corrupt base64');
+    };
+    const prompt = h.el('textarea', { class: 'prompt' });
+    h.document.body.appendChild(prompt);
+
+    const promise = h.context.aiStudioBroadcast({
+      prompt: 'bad file payload',
+      autoSubmit: true,
+      filesJson: JSON.stringify([
+        { name: 'bad.png', mimeType: 'image/png', base64: '!!!invalid!!!' },
+      ]),
+      selectors: DEFAULT_SELECTORS,
+    });
+    const report = JSON.parse(await h.timers.runUntilSettled(promise));
+    assert.ok(report.error);
+    assert.equal(h.window.__aiStudioMultiLastSubmitAt, prevSubmitAt);
+  }
+});

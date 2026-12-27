@@ -214,6 +214,11 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
     }
   }
 
+  bool get _supportsSyncZoom =>
+      _viewMode == CompareViewMode.quad ||
+      (_viewMode == CompareViewMode.sideBySide &&
+          _abSubMode == AbCompareSubMode.sideBySide);
+
   int _resolveImageIndex(
     List<GeneratedImageRecord> images, {
     required String? imageId,
@@ -597,11 +602,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
       _resetZoom(restoreFocus: true);
       return KeyEventResult.handled;
     }
-    final supportsSyncZoom =
-        _viewMode == CompareViewMode.quad ||
-        (_viewMode == CompareViewMode.sideBySide &&
-            _abSubMode != AbCompareSubMode.flicker);
-    if (key == LogicalKeyboardKey.keyS && supportsSyncZoom) {
+    if (key == LogicalKeyboardKey.keyS && _supportsSyncZoom) {
       _toggleSyncZoom();
       return KeyEventResult.handled;
     }
@@ -715,7 +716,9 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
           CompareViewMode.sideBySide =>
             _abSubMode == AbCompareSubMode.flicker
                 ? 'ショートカット: [Space長押し/タップ] A/B切替 / [Z] ズーム解除 / [1-2] 採用切替'
-                : 'ショートカット: [1-2] A/B採用切替 / [Z] ズーム解除 / [S] 同期切替',
+                : (_abSubMode == AbCompareSubMode.wipe
+                    ? 'ショートカット: [1-2] A/B採用切替 / [Z] ズーム解除'
+                    : 'ショートカット: [1-2] A/B採用切替 / [Z] ズーム解除 / [S] 同期切替'),
           CompareViewMode.single => 'ショートカット: [1] 採用切替 / [Z] ズーム解除',
         };
 
@@ -862,11 +865,12 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
                           _requestCompareFocus();
                         },
                       ),
-                      FilterChip(
-                        label: const Text('同期ズーム'),
-                        selected: _syncZoom,
-                        onSelected: (_) => _toggleSyncZoom(),
-                      ),
+                      if (_supportsSyncZoom)
+                        FilterChip(
+                          label: const Text('同期ズーム'),
+                          selected: _syncZoom,
+                          onSelected: (_) => _toggleSyncZoom(),
+                        ),
                       Chip(
                         label: Text(session.sourceMode.label),
                         visualDensity: VisualDensity.compact,

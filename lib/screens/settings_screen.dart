@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -12,15 +13,31 @@ import '../widgets/api_cost_summary_card.dart';
 import '../widgets/library_storage_card.dart';
 import '../widgets/ui_helpers.dart';
 
+class SettingsBackGuard {
+  const SettingsBackGuard({
+    required this.isDirty,
+    required this.confirmDiscard,
+    required this.resetDraft,
+  });
+
+  final bool Function() isDirty;
+  final Future<bool> Function() confirmDiscard;
+  final VoidCallback resetDraft;
+}
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
     required this.controller,
     this.isActive = true,
+    this.onRegisterBackGuard,
+    this.onDirtyChanged,
   });
 
   final WorkspaceController controller;
   final bool isActive;
+  final ValueChanged<SettingsBackGuard?>? onRegisterBackGuard;
+  final ValueChanged<bool>? onDirtyChanged;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -75,6 +92,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _uaError;
   int _dropdownResetSeq = 0;
   bool _wasDirty = false;
+  bool _isSyncingProgrammatically = false;
+  late final SettingsBackGuard _backGuard;
   late String _prevApiKeyText;
   late String _prevCustomModelText;
   late String _prevPromptOptModelText;
@@ -105,27 +124,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _selectorJsonCtrl.text != _lastSyncedSelectorPrettyJson;
   }
 
+  void _notifyDirtyChanged(bool isDirty) {
+    final cb = widget.onDirtyChanged;
+    if (cb == null) return;
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.idle) {
+      cb(isDirty);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        widget.onDirtyChanged?.call(isDirty);
+      });
+    }
+  }
+
   void _resetControllersToSettings(AppSettings s) {
-    _connectionTestCancelToken?.cancel();
-    _connectionTestCancelToken = null;
-    _testingConnection = false;
-    _connectionMessage = null;
-    _connectionOk = false;
-    _userClearedApiKey = false;
-    _lastSyncedSettings = s;
-    _lastSyncedSelectorPrettyJson = s.selectorConfig.toPrettyJson();
-    _apiKeyCtrl.text = s.geminiApiKey;
-    _customModelCtrl.text = s.customApiModelId;
-    _promptOptimizationModelCtrl.text = s.promptOptimizationModelId;
-    _aiStudioUrlCtrl.text = s.aiStudioUrl;
-    _aiStudioImageUrlCtrl.text = s.aiStudioImageUrl;
-    _customUaCtrl.text = s.customUserAgent;
-    _account1LabelCtrl.text = s.account1Label;
-    _account2LabelCtrl.text = s.account2Label;
-    _account3LabelCtrl.text = s.account3Label;
-    _account4LabelCtrl.text = s.account4Label;
-    _selectorJsonCtrl.text = _lastSyncedSelectorPrettyJson;
-    _recordPrevTexts();
+    final prevSyncing = _isSyncingProgrammatically;
+    _isSyncingProgrammatically = true;
+    try {
+      _connectionTestCancelToken?.cancel();
+      _connectionTestCancelToken = null;
+      _testingConnection = false;
+      _connectionMessage = null;
+      _connectionOk = false;
+      _userClearedApiKey = false;
+      _lastSyncedSettings = s;
+      _lastSyncedSelectorPrettyJson = s.selectorConfig.toPrettyJson();
+      _apiKeyCtrl.text = s.geminiApiKey;
+      _customModelCtrl.text = s.customApiModelId;
+      _promptOptimizationModelCtrl.text = s.promptOptimizationModelId;
+      _aiStudioUrlCtrl.text = s.aiStudioUrl;
+      _aiStudioImageUrlCtrl.text = s.aiStudioImageUrl;
+      _customUaCtrl.text = s.customUserAgent;
+      _account1LabelCtrl.text = s.account1Label;
+      _account2LabelCtrl.text = s.account2Label;
+      _account3LabelCtrl.text = s.account3Label;
+      _account4LabelCtrl.text = s.account4Label;
+      _selectorJsonCtrl.text = _lastSyncedSelectorPrettyJson;
+      _recordPrevTexts();
+    } finally {
+      _isSyncingProgrammatically = prevSyncing;
+    }
+  }
+
+  void _resetDraftToSynced() {
+    if (!mounted) return;
+    setState(() => _resetControllersToSettings(_lastSyncedSettings));
   }
 
   void _onFormFieldChanged() {
@@ -213,9 +256,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final nextDirty = _computeIsDirty();
     if (nextDirty != _wasDirty) {
       _wasDirty = nextDirty;
+      _notifyDirtyChanged(nextDirty);
       needsRebuild = true;
     }
-    if (needsRebuild) {
+    if (needsRebuild && !_isSyncingProgrammatically) {
       setState(() {});
     }
   }
@@ -228,7 +272,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _prevImageUrlText = _aiStudioImageUrlCtrl.text;
     _prevCustomUaText = _customUaCtrl.text;
     _prevSelectorJsonText = _selectorJsonCtrl.text;
-    _wasDirty = _computeIsDirty();
+    final nextDirty = _computeIsDirty();
+    final dirtyChanged = nextDirty != _wasDirty;
+    _wasDirty = nextDirty;
+    if (dirtyChanged) {
+      _notifyDirtyChanged(nextDirty);
+    }
   }
 
   void _maskApiKeyIfShown() {
@@ -263,6 +312,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       text: _lastSyncedSelectorPrettyJson,
     );
     _recordPrevTexts();
+    _backGuard = SettingsBackGuard(
+      isDirty: _computeIsDirty,
+      confirmDiscard: _confirmDiscardDialog,
+      resetDraft: _resetDraftToSynced,
+    );
+    widget.onRegisterBackGuard?.call(_backGuard);
+    final initialDirty = _wasDirty;
+    if (widget.onDirtyChanged != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        widget.onDirtyChanged?.call(initialDirty);
+      });
+    }
     for (final c in _allControllers) {
       c.addListener(_onFormFieldChanged);
     }
@@ -291,6 +353,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.onRegisterBackGuard, widget.onRegisterBackGuard)) {
+      oldWidget.onRegisterBackGuard?.call(null);
+      widget.onRegisterBackGuard?.call(_backGuard);
+    }
     if (oldWidget.isActive && !widget.isActive) {
       _obscureApiKey = true;
     }
@@ -322,9 +388,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _observedSupportsMultiAccount = widget.controller.supportsMultiAccount;
       _resetControllersToSettings(widget.controller.settings);
     } else if (!oldWidget.isActive && widget.isActive) {
+      final isBusyNow = _isControllerBusy(widget.controller);
+      if (isBusyNow) {
+        _staggerSaveDebounce?.cancel();
+        _pendingSliderStaggerMs = null;
+      }
+      _observedIsBusy = isBusyNow;
       if (_pendingRebuildWhileInactive) {
         _pendingRebuildWhileInactive = false;
-        _observedIsBusy = _isControllerBusy(widget.controller);
         _observedSupportsMultiAccount = widget.controller.supportsMultiAccount;
         _syncSettingsFields(widget.controller.settings);
       }
@@ -333,6 +404,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _syncSettingsFields(AppSettings next) {
     if (next == _lastSyncedSettings) return;
+    final prevSyncing = _isSyncingProgrammatically;
+    _isSyncingProgrammatically = true;
+    try {
 
     void syncField(
       TextEditingController ctrl,
@@ -424,6 +498,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     _lastSyncedSettings = next;
     _recordPrevTexts();
+    } finally {
+      _isSyncingProgrammatically = prevSyncing;
+    }
   }
 
   void _handleExternalSettingsChange() {
@@ -438,24 +515,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
         nextIsBusy != _observedIsBusy ||
         nextSupportsMulti != _observedSupportsMultiAccount;
     if (!relevantChanged) return;
+    if (nextIsBusy) {
+      _staggerSaveDebounce?.cancel();
+      _pendingSliderStaggerMs = null;
+    }
     if (!widget.isActive) {
       _pendingRebuildWhileInactive = true;
       return;
     }
     _observedIsBusy = nextIsBusy;
     _observedSupportsMultiAccount = nextSupportsMulti;
-    if (nextIsBusy) {
-      _staggerSaveDebounce?.cancel();
-      _pendingSliderStaggerMs = null;
-    }
     if (settingsChanged) {
       _syncSettingsFields(next);
     }
     setState(() {});
   }
 
+  Future<bool> _confirmDiscardDialog() async {
+    if (!mounted ||
+        !widget.isActive ||
+        !_computeIsDirty() ||
+        _isConfirmingDiscard) {
+      return false;
+    }
+    _isConfirmingDiscard = true;
+    final dialogCtrl = widget.controller;
+    final bool? leave;
+    try {
+      leave = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('未保存の変更があります'),
+          content: const Text('保存していない設定変更を破棄して戻りますか？'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('破棄して戻る'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _isConfirmingDiscard = false;
+    }
+    return leave == true &&
+        mounted &&
+        widget.isActive &&
+        identical(widget.controller, dialogCtrl);
+  }
+
   @override
   void dispose() {
+    widget.onRegisterBackGuard?.call(null);
     widget.controller.removeListener(_handleExternalSettingsChange);
     _connectionTestCancelToken?.cancel();
     _connectionTestCancelToken = null;
@@ -859,54 +974,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           AppSettings.maxBroadcastStaggerIntervalMs,
         );
 
-    return PopScope(
-      canPop: !widget.isActive || !isDirty,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop ||
-            !widget.isActive ||
-            !_computeIsDirty() ||
-            _isConfirmingDiscard) {
-          return;
-        }
-        _isConfirmingDiscard = true;
-        final dialogCtrl = widget.controller;
-        final bool? leave;
-        try {
-          leave = await showDialog<bool>(
-            context: context,
-            builder: (dialogContext) => AlertDialog(
-              title: const Text('未保存の変更があります'),
-              content: const Text('保存していない設定変更を破棄して戻りますか？'),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(false),
-                  child: const Text('キャンセル'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(true),
-                  child: const Text('破棄して戻る'),
-                ),
-              ],
-            ),
-          );
-        } finally {
-          _isConfirmingDiscard = false;
-        }
-        if (leave == true &&
-            mounted &&
-            widget.isActive &&
-            identical(widget.controller, dialogCtrl)) {
-          setState(() => _resetControllersToSettings(_lastSyncedSettings));
-          if (!context.mounted) return;
-          final nav = Navigator.of(context);
-          if (nav.canPop()) {
-            nav.pop();
-          } else {
-            await SystemNavigator.pop();
-          }
-        }
-      },
-      child: Column(
+    final content = Column(
             children: [
               Expanded(
                 child: ListView(
@@ -1779,7 +1847,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ],
-          ),
-        );
+          );
+    if (widget.onRegisterBackGuard != null) {
+      return content;
+    }
+    return PopScope(
+      canPop: !widget.isActive || !isDirty,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final discarded = await _confirmDiscardDialog();
+        if (!discarded || !context.mounted) return;
+        _resetDraftToSynced();
+        final nav = Navigator.of(context);
+        if (nav.canPop()) {
+          nav.pop();
+        } else {
+          await SystemNavigator.pop();
+        }
+      },
+      child: content,
+    );
   }
 }

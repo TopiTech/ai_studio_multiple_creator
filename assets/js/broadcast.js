@@ -713,7 +713,11 @@ async function aiStudioBroadcast(payload) {
             report.rateLimitText = postRateLimit;
           }
         }
-        if (!report.submitted && report.submitMethod !== 'aborted_after_click') {
+        if (
+          !report.submitted &&
+          report.submitMethod !== 'aborted_after_click' &&
+          report.submitMethod !== 'click_uploading'
+        ) {
           if (clickedSubmit) {
             window.__aiStudioMultiLastSubmitAt = null;
           }
@@ -723,7 +727,9 @@ async function aiStudioBroadcast(payload) {
     } catch (e) {
       report.error = String(e);
       if (!report.submitted) {
-        window.__aiStudioMultiLastSubmitAt = null;
+        if (baselineUpdated) {
+          window.__aiStudioMultiLastSubmitAt = null;
+        }
         restoreBaselineIfNeeded();
       }
     }

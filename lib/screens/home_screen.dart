@@ -1,3 +1,4 @@
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -17,12 +18,14 @@ class HomeScreen extends StatefulWidget {
     this.pickDirectoryOverride,
     this.safWriterOverride,
     this.captureNotificationDuration = const Duration(seconds: 8),
+    this.captureRouteObserver,
   });
 
   final WorkspaceController controller;
   final PickDirectoryCallback? pickDirectoryOverride;
   final SafFileWriter? safWriterOverride;
   final Duration captureNotificationDuration;
+  final CaptureOverlayRouteObserver? captureRouteObserver;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -33,6 +36,12 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isWorkspaceFocusMode = false;
   late bool _isInitialized;
   late int _lastWorkspaceNavigationSeq;
+  late bool _isInteractionBusy;
+  late bool _isAdvancedMode;
+  bool _isSettingsDirty = false;
+  bool _isConfirmingExit = false;
+  int _exitConfirmSeq = 0;
+  SettingsBackGuard? _settingsBackGuard;
   VoidCallback? _exitWorkspaceFocusCallback;
   bool _pendingFocusResetScheduled = false;
 
@@ -41,6 +50,8 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _isInitialized = widget.controller.isInitialized;
     _lastWorkspaceNavigationSeq = widget.controller.workspaceNavigationSeq;
+    _isInteractionBusy = widget.controller.isInteractionBusy;
+    _isAdvancedMode = widget.controller.isAdvancedMode;
     widget.controller.addListener(_onControllerChanged);
   }
 
@@ -51,6 +62,10 @@ class _HomeScreenState extends State<HomeScreen> {
       oldWidget.controller.removeListener(_onControllerChanged);
       _isInitialized = widget.controller.isInitialized;
       _lastWorkspaceNavigationSeq = widget.controller.workspaceNavigationSeq;
+      _isInteractionBusy = widget.controller.isInteractionBusy;
+      _isAdvancedMode = widget.controller.isAdvancedMode;
+      _exitConfirmSeq++;
+      _isConfirmingExit = false;
       widget.controller.addListener(_onControllerChanged);
     }
   }
@@ -65,18 +80,40 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     final nextInit = widget.controller.isInitialized;
     final nextNavSeq = widget.controller.workspaceNavigationSeq;
+    final nextBusy = widget.controller.isInteractionBusy;
+    final nextAdvanced = widget.controller.isAdvancedMode;
     if (nextInit != _isInitialized ||
-        nextNavSeq != _lastWorkspaceNavigationSeq) {
+        nextNavSeq != _lastWorkspaceNavigationSeq ||
+        nextBusy != _isInteractionBusy ||
+        nextAdvanced != _isAdvancedMode) {
       if (nextNavSeq != _lastWorkspaceNavigationSeq) {
         FocusManager.instance.primaryFocus?.unfocus();
       }
       setState(() {
         _isInitialized = nextInit;
+        _isInteractionBusy = nextBusy;
+        _isAdvancedMode = nextAdvanced;
         if (nextNavSeq != _lastWorkspaceNavigationSeq) {
           _lastWorkspaceNavigationSeq = nextNavSeq;
           _isWorkspaceFocusMode = false;
           _selectedTab = 0;
         }
+      });
+    }
+  }
+
+  void _registerSettingsBackGuard(SettingsBackGuard? guard) {
+    _settingsBackGuard = guard;
+  }
+
+  void _handleSettingsDirtyChanged(bool isDirty) {
+    if (!mounted || isDirty == _isSettingsDirty) return;
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.idle) {
+      setState(() => _isSettingsDirty = isDirty);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || isDirty == _isSettingsDirty) return;
+        setState(() => _isSettingsDirty = isDirty);
       });
     }
   }
@@ -173,6 +210,8 @@ class _HomeScreenState extends State<HomeScreen> {
       SettingsScreen(
         controller: widget.controller,
         isActive: _selectedTab == 2,
+        onRegisterBackGuard: _registerSettingsBackGuard,
+        onDirtyChanged: _handleSettingsDirtyChanged,
       ),
     ];
 
@@ -241,30 +280,45 @@ class _HomeScreenState extends State<HomeScreen> {
             destinations: destinations,
           );
 
-    final ctrl = widget.controller;
-    return ListenableBuilder(
-      listenable: ctrl,
-      builder: (context, _) {
-        final isRunningWork = ctrl.isInteractionBusy;
-        return PopScope(
-          canPop: !isInWorkspaceFocus && !isRunningWork,
-          onPopInvokedWithResult: (didPop, _) async {
-            if (didPop) return;
-            if (isInWorkspaceFocus) {
-              if (_exitWorkspaceFocusCallback != null) {
-                _exitWorkspaceFocusCallback!();
-              } else if (_isWorkspaceFocusMode) {
-                setState(() => _isWorkspaceFocusMode = false);
-              }
+    final onSettingsTab = _selectedTab == 2;
+    final scheme = Theme.of(context).colorScheme;
+    final shouldBlockPop =
+        isInWorkspaceFocus ||
+        (onSettingsTab && _isSettingsDirty) ||
+        _isInteractionBusy;
+    return PopScope(
+      canPop: !shouldBlockPop,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        if (isInWorkspaceFocus) {
+          if (_exitWorkspaceFocusCallback != null) {
+            _exitWorkspaceFocusCallback!();
+          } else if (_isWorkspaceFocusMode) {
+            setState(() => _isWorkspaceFocusMode = false);
+          }
+          return;
+        }
+        if (_isConfirmingExit) return;
+        final needsSettingsDiscard =
+            _selectedTab == 2 && (_settingsBackGuard?.isDirty() ?? false);
+        final needsBusyConfirm = widget.controller.isInteractionBusy;
+        if (!needsSettingsDiscard && !needsBusyConfirm) {
+          return;
+        }
+        _isConfirmingExit = true;
+        final seq = ++_exitConfirmSeq;
+        final dialogCtrl = widget.controller;
+        try {
+          if (needsSettingsDiscard) {
+            final discarded = await _settingsBackGuard!.confirmDiscard();
+            if (!discarded ||
+                !mounted ||
+                !identical(widget.controller, dialogCtrl)) {
               return;
             }
-            if (!ctrl.isInteractionBusy) {
-              final nav = Navigator.of(context);
-              if (nav.canPop()) {
-                nav.pop();
-              }
-              return;
-            }
+          }
+          if (widget.controller.isInteractionBusy) {
+            if (!context.mounted) return;
             final leave = await showDialog<bool>(
               context: context,
               builder: (dialogContext) => AlertDialog(
@@ -284,16 +338,29 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             );
-            if (leave == true && context.mounted) {
-              final nav = Navigator.of(context);
-              if (nav.canPop()) {
-                nav.pop();
-              } else {
-                await SystemNavigator.pop();
-              }
+            if (leave != true ||
+                !mounted ||
+                !identical(widget.controller, dialogCtrl)) {
+              return;
             }
-          },
-          child: Scaffold(
+          }
+          if (needsSettingsDiscard) {
+            _settingsBackGuard?.resetDraft();
+          }
+          if (!context.mounted) return;
+          final nav = Navigator.of(context);
+          if (nav.canPop()) {
+            nav.pop();
+          } else {
+            await SystemNavigator.pop();
+          }
+        } finally {
+          if (seq == _exitConfirmSeq) {
+            _isConfirmingExit = false;
+          }
+        }
+      },
+      child: Scaffold(
       appBar: isCompactWorkspace
           ? null
           : AppBar(
@@ -306,57 +373,48 @@ class _HomeScreenState extends State<HomeScreen> {
                 preferredSize: const Size.fromHeight(1),
                 child: Divider(
                   height: 1,
-                  color: Theme.of(context).colorScheme.outlineVariant,
+                  color: scheme.outlineVariant,
                 ),
               ),
               actions: [
-                ListenableBuilder(
-                  listenable: widget.controller,
-                  builder: (context, _) {
-                    if (!widget.controller.isAdvancedMode) {
-                      return const SizedBox.shrink();
-                    }
-                    final scheme = Theme.of(context).colorScheme;
-                    final onSettingsTab = _selectedTab == 2;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: ActionChip(
-                        avatar: Icon(
-                          Icons.tune,
-                          size: 14,
-                          color: onSettingsTab
-                              ? scheme.onSurfaceVariant
-                              : scheme.primary,
-                        ),
-                        label: Text(
-                          'アドバンス',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(
-                                color: onSettingsTab
-                                    ? scheme.onSurfaceVariant
-                                    : scheme.primary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                        ),
-                        visualDensity: VisualDensity.compact,
-                        side: BorderSide(
-                          color: (onSettingsTab
-                                  ? scheme.outlineVariant
-                                  : scheme.primary)
-                              .withValues(alpha: 0.4),
-                        ),
-                        backgroundColor: (onSettingsTab
-                                ? scheme.surfaceContainerHighest
-                                : scheme.primaryContainer)
-                            .withValues(alpha: 0.45),
-                        tooltip: onSettingsTab
-                            ? 'アドバンスモード有効（設定タブ表示中）'
-                            : '設定でアドバンスモードを変更',
-                        onPressed: onSettingsTab ? null : () => _selectTab(2),
+                if (_isAdvancedMode)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: ActionChip(
+                      avatar: Icon(
+                        Icons.tune,
+                        size: 14,
+                        color: onSettingsTab
+                            ? scheme.onSurfaceVariant
+                            : scheme.primary,
                       ),
-                    );
-                  },
-                ),
+                      label: Text(
+                        'アドバンス',
+                        style: Theme.of(context).textTheme.labelSmall
+                            ?.copyWith(
+                              color: onSettingsTab
+                                  ? scheme.onSurfaceVariant
+                                  : scheme.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      side: BorderSide(
+                        color: (onSettingsTab
+                                ? scheme.outlineVariant
+                                : scheme.primary)
+                            .withValues(alpha: 0.4),
+                      ),
+                      backgroundColor: (onSettingsTab
+                              ? scheme.surfaceContainerHighest
+                              : scheme.primaryContainer)
+                          .withValues(alpha: 0.45),
+                      tooltip: onSettingsTab
+                          ? 'アドバンスモード有効（設定タブ表示中）'
+                          : '設定でアドバンスモードを変更',
+                      onPressed: onSettingsTab ? null : () => _selectTab(2),
+                    ),
+                  ),
               ],
             ),
       body: Stack(
@@ -381,6 +439,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 autoDismissDuration: widget.captureNotificationDuration,
                 pickDirectoryOverride: widget.pickDirectoryOverride,
                 safWriterOverride: widget.safWriterOverride,
+                routeObserver: widget.captureRouteObserver,
                 onInspectSession: (sessionId) {
                   Navigator.of(context).push<void>(
                     MaterialPageRoute<void>(
@@ -400,8 +459,6 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       bottomNavigationBar: bottomNavigationBar,
       ),
-        );
-      },
     );
   }
 }

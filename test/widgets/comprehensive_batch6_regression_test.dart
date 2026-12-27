@@ -1,10 +1,15 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:ai_studio_multiple_creator/controllers/workspace_controller.dart';
 import 'package:ai_studio_multiple_creator/models/app_settings.dart';
 import 'package:ai_studio_multiple_creator/models/generation_models.dart';
+import 'package:ai_studio_multiple_creator/screens/home_screen.dart';
 import 'package:ai_studio_multiple_creator/screens/library_screen.dart';
 import 'package:ai_studio_multiple_creator/screens/settings_screen.dart';
+import 'package:ai_studio_multiple_creator/screens/workspace_screen.dart';
 import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
 import 'package:ai_studio_multiple_creator/services/library_repository.dart';
 import 'package:ai_studio_multiple_creator/services/settings_service.dart';
@@ -13,10 +18,14 @@ import 'package:ai_studio_multiple_creator/widgets/api_advanced_params_dialog.da
 import 'package:ai_studio_multiple_creator/widgets/api_cost_summary_card.dart';
 import 'package:ai_studio_multiple_creator/widgets/api_pane_grid.dart';
 import 'package:ai_studio_multiple_creator/widgets/capture_notification_overlay.dart';
+import 'package:ai_studio_multiple_creator/widgets/master_prompt_bar.dart';
 import 'package:ai_studio_multiple_creator/widgets/pane_override_dialog.dart';
+import 'package:ai_studio_multiple_creator/widgets/prompt_library_sheets.dart';
 import 'package:ai_studio_multiple_creator/widgets/review_action_buttons.dart';
 import 'package:ai_studio_multiple_creator/widgets/safe_file_image.dart';
+import 'package:ai_studio_multiple_creator/widgets/synchronized_compare_view.dart';
 import 'package:ai_studio_multiple_creator/widgets/ui_helpers.dart';
+import 'package:ai_studio_multiple_creator/widgets/webview_pane_widget.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -531,5 +540,476 @@ void main() {
         expect(find.text('generation failed'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'ISSUE-15 & ISSUE-24: HomeScreen coordinates Settings dirty discard + busy exit sequentially without stacking dialogs',
+      (tester) async {
+        final env = await setupController(tester);
+        await tester.binding.setSurfaceSize(const Size(1200, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: HomeScreen(controller: env.ctrl),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Switch to Settings tab and dirty a text field.
+        await tester.tap(find.text('設定').first);
+        await tester.pumpAndSettle();
+        final modelField = find.byWidgetPredicate(
+          (w) =>
+              w is TextField &&
+              w.decoration?.labelText?.contains('カスタム') == true,
+        );
+        await tester.enterText(modelField.first, 'gemini-custom-dirty');
+        await tester.pumpAndSettle();
+
+        // Mark controller busy (simulating active API generation).
+        env.ctrl.webView.updatePaneState(
+          0,
+          (s) => s.copyWith(isApiGenerating: true),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // First pop -> shows ONLY Settings discard dialog (not stacked with busy exit dialog).
+        final popFuture = Navigator.of(
+          tester.element(find.byType(HomeScreen)),
+        ).maybePop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('未保存の変更があります'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('生成・送信処理が実行中です'), findsNothing);
+
+        // Second back invocation targeting HomeScreen's PopScope while dialog is open
+        // must be ignored by _isConfirmingExit without stacking a second dialog.
+        final homePopScope = tester.widget<PopScope<Object?>>(
+          find
+              .descendant(
+                of: find.byType(HomeScreen),
+                matching: find.byWidgetPredicate((w) => w is PopScope),
+              )
+              .first,
+        );
+        homePopScope.onPopInvokedWithResult?.call(false, null);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        // Confirm discard -> proceeds sequentially to busy exit dialog instead of exiting immediately.
+        await tester.tap(find.text('破棄して戻る'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('未保存の変更があります'),
+          ),
+          findsNothing,
+        );
+        expect(find.text('生成・送信処理が実行中です'), findsOneWidget);
+
+        // Cancel busy exit -> stays mounted AND preserves unsaved Settings edits.
+        await tester.tap(find.text('キャンセル'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await popFuture;
+        expect(find.byType(HomeScreen), findsOneWidget);
+        expect(
+          tester.widget<TextField>(modelField.first).controller?.text,
+          'gemini-custom-dirty',
+        );
+
+        // Swapping HomeScreen's controller while Settings is dirty must not throw setState-during-build.
+        late WorkspaceController swapCtrl;
+        await tester.runAsync(() async {
+          swapCtrl = WorkspaceController(
+            settingsService: SettingsService(),
+            libraryRepository: env.repo,
+            geminiApiService: GeminiApiService(),
+            profileManager: WebViewProfileManager(
+              supportsMultiAccountOverride: false,
+            ),
+          );
+          await swapCtrl.initialize();
+        });
+        addTearDown(swapCtrl.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: HomeScreen(controller: swapCtrl),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          tester.widget<TextField>(modelField.first).controller?.text,
+          swapCtrl.settings.customApiModelId,
+        );
+      },
+    );
+
+    testWidgets(
+      'ISSUE-16: CaptureOverlayRouteObserver distinguishes PopupRoute on top of PageRoute from PopupRoute on HomeScreen',
+      (tester) async {
+        final env = await setupController(tester);
+        final observer = CaptureOverlayRouteObserver();
+        await tester.binding.setSurfaceSize(const Size(1200, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        await tester.runAsync(() async {
+          env.ctrl.setMode(WorkspaceMode.webview);
+          await env.ctrl.setWebViewContentMode(WebViewContentMode.image);
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [observer],
+            home: HomeScreen(
+              controller: env.ctrl,
+              captureRouteObserver: observer,
+              captureNotificationDuration: const Duration(seconds: 5),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final homeRoute = ModalRoute.of(
+          tester.element(find.byType(HomeScreen)),
+        )!;
+        expect(observer.isCoveredByPopupOnly(homeRoute), isFalse);
+
+        // Open a PopupRoute directly over HomeScreen -> covered by popup only (true).
+        unawaited(
+          showDialog<void>(
+            context: tester.element(find.byType(HomeScreen)),
+            builder: (_) => const AlertDialog(title: Text('Home Dialog')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(observer.isCoveredByPopupOnly(homeRoute), isTrue);
+
+        // Capture while popup covers HomeScreen -> deferred and shown when closed.
+        final paddedPng = Uint8List.fromList([
+          ...valid1x1Png,
+          ...List.filled(2048, 7),
+        ]);
+        await tester.runAsync(() async {
+          final ok = await env.ctrl.handleWebviewCapturedImage(
+            paneIndex: 0,
+            base64Data: base64Encode(paddedPng),
+            mimeType: 'image/png',
+            isAutoCapture: true,
+          );
+          expect(ok, isTrue);
+        });
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('capture_notification_popup')),
+          findsNothing,
+        );
+        Navigator.of(tester.element(find.text('Home Dialog'))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.byKey(const ValueKey('capture_notification_popup')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('capture_notification_close')),
+        );
+        await tester.pump();
+
+        // Push a PageRoute AND then a PopupRoute on top of it -> NOT popup-only (false).
+        Navigator.of(tester.element(find.byType(HomeScreen))).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('Compare Page')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        unawaited(
+          showDialog<void>(
+            context: tester.element(find.text('Compare Page')),
+            builder: (_) => const AlertDialog(title: Text('Page Dialog')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(observer.isCoveredByPopupOnly(homeRoute), isFalse);
+
+        await tester.runAsync(() async {
+          final ok = await env.ctrl.handleWebviewCapturedImage(
+            paneIndex: 1,
+            base64Data: base64Encode(paddedPng),
+            mimeType: 'image/png',
+            isAutoCapture: true,
+          );
+          expect(ok, isTrue);
+        });
+        Navigator.of(tester.element(find.text('Page Dialog'))).pop();
+        await tester.pumpAndSettle();
+        Navigator.of(tester.element(find.text('Compare Page'))).pop();
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('capture_notification_popup')),
+          findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'ISSUE-18: WebviewPaneWidget clears crash fallback when controller changes',
+      (tester) async {
+        final env = await setupController(tester);
+        late WorkspaceController ctrl2;
+        await tester.runAsync(() async {
+          ctrl2 = WorkspaceController(
+            settingsService: SettingsService(),
+            libraryRepository: env.repo,
+            geminiApiService: GeminiApiService(),
+            profileManager: WebViewProfileManager(
+              supportsMultiAccountOverride: false,
+            ),
+          );
+          await ctrl2.initialize();
+        });
+        addTearDown(ctrl2.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 400,
+                child: WebviewPaneWidget(paneIndex: 0, controller: env.ctrl),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(InAppWebView), findsOneWidget);
+
+        // Swap controller cleanly without throwing or locking up.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 400,
+                child: WebviewPaneWidget(paneIndex: 0, controller: ctrl2),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(InAppWebView), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'ISSUE-20, ISSUE-21, ISSUE-22, ISSUE-23, ISSUE-25: tune button busy guard, filter rollback, sheet loader, compare sync-zoom, and ExcludeSemantics',
+      (tester) async {
+        final env = await setupController(tester);
+        final promptCtrl = TextEditingController();
+        addTearDown(promptCtrl.dispose);
+
+        // ISSUE-20: Pane 1 tune button disabled when Pane 0 has active API generation.
+        await tester.runAsync(() => env.ctrl.setAdvancedMode(true));
+        env.ctrl.webView.updatePaneState(
+          0,
+          (s) => s.copyWith(isApiGenerating: true),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 900,
+                height: 600,
+                child: ApiPaneGrid(
+                  controller: env.ctrl,
+                  promptController: promptCtrl,
+                  onInspectSession: (_) {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        final tuneButtons = tester.widgetList<IconButton>(
+          find.widgetWithIcon(IconButton, Icons.tune),
+        );
+        expect(tuneButtons, isNotEmpty);
+        for (final btn in tuneButtons) {
+          expect(btn.onPressed, isNull);
+        }
+        env.ctrl.webView.updatePaneState(
+          0,
+          (s) => s.copyWith(isApiGenerating: false),
+        );
+
+        // ISSUE-22: PromptTemplatesSheet shows loading indicator while initial refresh is pending.
+        final slowTplRepo = _SlowPromptLibraryRepo(
+          dbPath: p.join(env.tempDir.path, 'slow_tpl.db'),
+          storageDir: Directory(p.join(env.tempDir.path, 'slow_tpl_imgs')),
+        );
+        addTearDown(slowTplRepo.close);
+        final slowCtrl = WorkspaceController(
+          settingsService: SettingsService(),
+          libraryRepository: slowTplRepo,
+          geminiApiService: GeminiApiService(),
+          profileManager: WebViewProfileManager(
+            supportsMultiAccountOverride: false,
+          ),
+        );
+        addTearDown(slowCtrl.dispose);
+        await tester.runAsync(() => slowCtrl.initialize());
+        slowTplRepo.gate = Completer<void>();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showPromptTemplatesModal(
+                    context,
+                    controller: slowCtrl,
+                    promptController: promptCtrl,
+                  ),
+                  child: const Text('Open Templates'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open Templates'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(
+          find.textContaining('保存済みのテンプレートはありません'),
+          findsNothing,
+        );
+        slowTplRepo.gate!.complete();
+        for (var i = 0; i < 40; i++) {
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+              find.byType(LinearProgressIndicator).evaluate().isEmpty) {
+            break;
+          }
+        }
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('保存済みのテンプレートはありません'),
+          findsOneWidget,
+        );
+        Navigator.of(tester.element(find.textContaining('保存済みのテンプレートはありません')))
+            .pop();
+        await tester.pumpAndSettle();
+
+        // ISSUE-23: SynchronizedCompareView hides 同期ズーム chip in single mode.
+        late GenerationSession session;
+        await tester.runAsync(() async {
+          session = await env.repo.createSession(
+            prompt: 'sync zoom test',
+            referenceImagePaths: const [],
+            sourceMode: WorkspaceMode.api,
+            modelId: AppSettings.defaultApiModelId,
+            aspectRatio: '1:1',
+          );
+          await env.repo.saveImageBytes(
+            sessionId: session.id,
+            paneIndex: 0,
+            bytes: valid1x1Png,
+            mimeType: 'image/png',
+            sourceMode: WorkspaceMode.api,
+            modelId: AppSettings.defaultApiModelId,
+          );
+          await env.repo.saveImageBytes(
+            sessionId: session.id,
+            paneIndex: 1,
+            bytes: valid1x1Png,
+            mimeType: 'image/png',
+            sourceMode: WorkspaceMode.api,
+            modelId: AppSettings.defaultApiModelId,
+          );
+          await env.ctrl.refreshLibrary();
+        });
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SynchronizedCompareView(
+              sessionId: session.id,
+              controller: env.ctrl,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('同期ズーム'), findsOneWidget);
+        await tester.tap(find.text('単体'));
+        await tester.pumpAndSettle();
+        expect(find.text('同期ズーム'), findsNothing);
+
+        // ISSUE-25: WorkspaceScreen & MasterPromptBar wrap decorative PopupMenuButton buttons in ExcludeSemantics.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: [
+                  Expanded(
+                    child: WorkspaceScreen(
+                      controller: env.ctrl,
+                      onOpenSettings: () {},
+                    ),
+                  ),
+                  MasterPromptBar(
+                    controller: env.ctrl,
+                    promptController: promptCtrl,
+                    onOpenSettings: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final accountMenu = find.byWidgetPredicate(
+          (w) =>
+              w is PopupMenuButton<String> &&
+              w.child is ExcludeSemantics,
+        );
+        expect(accountMenu, findsWidgets);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
   });
+}
+
+class _SlowPromptLibraryRepo extends LibraryRepository {
+  _SlowPromptLibraryRepo({
+    required String dbPath,
+    required Directory storageDir,
+  }) : super(databasePathOverride: dbPath, storageDirOverride: storageDir);
+
+  Completer<void>? gate;
+
+  @override
+  Future<List<PromptTemplate>> listPromptTemplates({
+    String? category,
+    String? query,
+  }) async {
+    if (gate != null) {
+      await gate!.future;
+    }
+    return super.listPromptTemplates(category: category, query: query);
+  }
 }

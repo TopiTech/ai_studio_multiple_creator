@@ -582,7 +582,7 @@ class ReferenceImageItem {
       }
       final strictMime = ref.strictResolvedMimeType;
       final effectiveMime = strictMime ??
-          (ref.mimeType.trim().isEmpty &&
+          (!ref.mimeType.trim().toLowerCase().startsWith('image/') &&
                   ImageMediaUtils._normalizedExtension(ref.filePath).isEmpty &&
                   ImageMediaUtils._normalizedExtension(ref.fileName).isEmpty
               ? detectedMime

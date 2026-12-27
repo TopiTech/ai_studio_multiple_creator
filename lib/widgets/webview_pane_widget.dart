@@ -46,8 +46,15 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
   int? _registeredPaneIndex;
   String? _activeControllerKey;
   String? _activeCaptureNonce;
+  String? _lastRenderedWebViewKey;
   bool _renderProcessCrashed = false;
   int _webviewRecreateSeq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastRenderedWebViewKey = _currentWebViewKey(widget.controller);
+  }
 
   static String _generateCaptureNonce() {
     final rng = Random.secure();
@@ -94,15 +101,23 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
   @override
   void didUpdateWidget(covariant WebviewPaneWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final nextKey = _currentWebViewKey(widget.controller);
+    final controllerOrPaneChanged =
+        !identical(oldWidget.controller, widget.controller) ||
+        oldWidget.paneIndex != widget.paneIndex;
+    final keyChanged = _lastRenderedWebViewKey != nextKey;
+    _lastRenderedWebViewKey = nextKey;
+    if (_renderProcessCrashed && (controllerOrPaneChanged || keyChanged)) {
+      _renderProcessCrashed = false;
+      _webviewRecreateSeq++;
+    }
     final active = _activeWebController;
     if (active == null) return;
-    final nextKey = _currentWebViewKey(widget.controller);
     if (_activeControllerKey != nextKey) {
       _releaseActiveController();
       return;
     }
-    if (!identical(oldWidget.controller, widget.controller) ||
-        oldWidget.paneIndex != widget.paneIndex) {
+    if (controllerOrPaneChanged) {
       (_registeredOwner ?? oldWidget.controller).unregisterWebController(
         _registeredPaneIndex ?? oldWidget.paneIndex,
         active,
@@ -174,6 +189,14 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
     final accountIndex = ctrl.accountIndexForPane(widget.paneIndex);
     final accountLabel = ctrl.settings.accountLabel(accountIndex);
     final webViewEnvironment = ctrl.webViewEnvironmentForPane(widget.paneIndex);
+    final currentKey = _currentWebViewKey(ctrl);
+    if (_lastRenderedWebViewKey != currentKey) {
+      _lastRenderedWebViewKey = currentKey;
+      if (_renderProcessCrashed) {
+        _renderProcessCrashed = false;
+        _webviewRecreateSeq++;
+      }
+    }
     final isLoginPage = WorkspaceController.isGoogleLoginUrl(state.currentUrl);
     final accountColors = accountAccentColors(theme.colorScheme, accountIndex);
     final badgeBg = accountColors.container;

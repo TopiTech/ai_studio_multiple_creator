@@ -844,7 +844,8 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
                           ),
                         ),
                         PopupMenuButton<int>(
-                          tooltip: 'タイムラグ間隔を選択（選択すると自動で有効になります）',
+                          tooltip:
+                              'タイムラグ間隔を選択: 現在 ${AppSettings.formatBroadcastStaggerLabel(ctrl.settings.broadcastStaggerIntervalMs)}（選択すると自動で有効になります）',
                           enabled: !isBusy,
                           initialValue:
                               ctrl.settings.broadcastStaggerIntervalMs,
@@ -878,34 +879,39 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
                                 ),
                               ),
                           ],
-                          child: Focus(
-                            canRequestFocus: false,
-                            descendantsAreFocusable: false,
-                            child: IgnorePointer(
-                              child: OutlinedButton(
-                                onPressed: isBusy ? null : () {},
-                                style: OutlinedButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      AppSettings.formatBroadcastStaggerLabel(
-                                        ctrl
-                                            .settings
-                                            .broadcastStaggerIntervalMs,
-                                      ),
+                          child: ExcludeSemantics(
+                            child: Focus(
+                              canRequestFocus: false,
+                              descendantsAreFocusable: false,
+                              child: IgnorePointer(
+                                child: OutlinedButton(
+                                  onPressed: isBusy ? null : () {},
+                                  style: OutlinedButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
                                     ),
-                                    const SizedBox(width: 2),
-                                    const Icon(Icons.arrow_drop_down, size: 16),
-                                  ],
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        AppSettings.formatBroadcastStaggerLabel(
+                                          ctrl
+                                              .settings
+                                              .broadcastStaggerIntervalMs,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      const Icon(
+                                        Icons.arrow_drop_down,
+                                        size: 16,
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
