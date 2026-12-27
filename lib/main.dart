@@ -115,7 +115,7 @@ Future<void> main() async {
   final initializedLibraryRepository = libraryRepository;
 
   runApp(
-    AiStudioMultipleBuilderApp(
+    AiStudioMultipleCreatorApp(
       controller: controller,
       onDispose: () => _disposeStartupResources(
         profileManager: initializedProfileManager,
@@ -133,7 +133,7 @@ class StartupErrorApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'AI Studio Multiple Builder',
+      title: 'AI Studio Multiple Creator',
       debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.system,
       theme: _buildAppTheme(Brightness.light, const Color(0xFF1A73E8)),
@@ -176,8 +176,8 @@ class StartupErrorApp extends StatelessWidget {
   }
 }
 
-class AiStudioMultipleBuilderApp extends StatefulWidget {
-  const AiStudioMultipleBuilderApp({
+class AiStudioMultipleCreatorApp extends StatefulWidget {
+  const AiStudioMultipleCreatorApp({
     super.key,
     required this.controller,
     this.onDispose,
@@ -187,12 +187,12 @@ class AiStudioMultipleBuilderApp extends StatefulWidget {
   final FutureOr<void> Function()? onDispose;
 
   @override
-  State<AiStudioMultipleBuilderApp> createState() =>
-      _AiStudioMultipleBuilderAppState();
+  State<AiStudioMultipleCreatorApp> createState() =>
+      _AiStudioMultipleCreatorAppState();
 }
 
-class _AiStudioMultipleBuilderAppState
-    extends State<AiStudioMultipleBuilderApp> {
+class _AiStudioMultipleCreatorAppState
+    extends State<AiStudioMultipleCreatorApp> {
   late final AppLifecycleListener _lifecycleListener;
   bool _onDisposeRan = false;
   bool _controllerDisposed = false;
@@ -249,7 +249,7 @@ class _AiStudioMultipleBuilderAppState
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'AI Studio Multiple Builder',
+      title: 'AI Studio Multiple Creator',
       debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.system,
       theme: _buildAppTheme(Brightness.light, const Color(0xFF1A73E8)),

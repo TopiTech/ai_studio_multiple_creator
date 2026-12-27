@@ -100,8 +100,8 @@ jobs:
       - run: flutter build windows --release
       - name: Archive Windows Release
         shell: pwsh
-        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath ai_studio_multiple_builder-windows-x64.zip
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath ai_studio_multiple_creator-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64-release
-          path: ai_studio_multiple_builder-windows-x64.zip
+          path: ai_studio_multiple_creator-windows-x64.zip

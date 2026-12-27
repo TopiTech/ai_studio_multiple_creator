@@ -49,22 +49,22 @@ flutter run -d android
    flutter build windows --release
    ```
 
-   ビルド完了後、`build\windows\x64\runner\Release\ai_studio_multiple_builder.exe` が生成されます。
+   ビルド完了後、`build\windows\x64\runner\Release\ai_studio_multiple_creator.exe` が生成されます。
 
 2. **起動**
 
    ```powershell
    # PowerShell の場合
-   .\build\windows\x64\runner\Release\ai_studio_multiple_builder.exe
+   .\build\windows\x64\runner\Release\ai_studio_multiple_creator.exe
    ```
 
    ```cmd
    :: コマンドプロンプトの場合
-   build\windows\x64\runner\Release\ai_studio_multiple_builder.exe
+   build\windows\x64\runner\Release\ai_studio_multiple_creator.exe
    ```
 
-   ※ エクスプローラーから `build\windows\x64\runner\Release\ai_studio_multiple_builder.exe` をダブルクリックして起動することもできます。
-   ※ 別フォルダや他の PC へコピーする場合は、`ai_studio_multiple_builder.exe` 単体ではなく `build\windows\x64\runner\Release\` フォルダ内のファイル一式（各種 `.dll` および `data\` フォルダ）をまとめて配置してください。
+   ※ エクスプローラーから `build\windows\x64\runner\Release\ai_studio_multiple_creator.exe` をダブルクリックして起動することもできます。
+   ※ 別フォルダや他の PC へコピーする場合は、`ai_studio_multiple_creator.exe` 単体ではなく `build\windows\x64\runner\Release\` フォルダ内のファイル一式（各種 `.dll` および `data\` フォルダ）をまとめて配置してください。
 
 ### Android APK のビルド
 

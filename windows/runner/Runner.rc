@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "com.topitech" "\0"
-            VALUE "FileDescription", "ai_studio_multiple_builder" "\0"
+            VALUE "FileDescription", "ai_studio_multiple_creator" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "ai_studio_multiple_builder" "\0"
+            VALUE "InternalName", "ai_studio_multiple_creator" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 com.topitech. All rights reserved." "\0"
-            VALUE "OriginalFilename", "ai_studio_multiple_builder.exe" "\0"
-            VALUE "ProductName", "ai_studio_multiple_builder" "\0"
+            VALUE "OriginalFilename", "ai_studio_multiple_creator.exe" "\0"
+            VALUE "ProductName", "ai_studio_multiple_creator" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

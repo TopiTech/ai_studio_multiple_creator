@@ -2,14 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:ai_studio_multiple_builder/controllers/workspace_controller.dart';
-import 'package:ai_studio_multiple_builder/models/app_settings.dart';
-import 'package:ai_studio_multiple_builder/models/generation_models.dart';
-import 'package:ai_studio_multiple_builder/services/ai_studio_js_bridge.dart';
-import 'package:ai_studio_multiple_builder/services/gemini_api_service.dart';
-import 'package:ai_studio_multiple_builder/services/library_repository.dart';
-import 'package:ai_studio_multiple_builder/services/settings_service.dart';
-import 'package:ai_studio_multiple_builder/services/webview_profile_manager.dart';
+import 'package:ai_studio_multiple_creator/controllers/workspace_controller.dart';
+import 'package:ai_studio_multiple_creator/models/app_settings.dart';
+import 'package:ai_studio_multiple_creator/models/generation_models.dart';
+import 'package:ai_studio_multiple_creator/services/ai_studio_js_bridge.dart';
+import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
+import 'package:ai_studio_multiple_creator/services/library_repository.dart';
+import 'package:ai_studio_multiple_creator/services/settings_service.dart';
+import 'package:ai_studio_multiple_creator/services/webview_profile_manager.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -360,7 +360,7 @@ void main() {
     test('LibraryRepository SAF export streams from file path and rolls back on mid-batch error', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel(
-        'com.topitech.ai_studio_multiple_builder/saf_export',
+        'com.topitech.ai_studio_multiple_creator/saf_export',
       );
       final writtenFiles = <String>[];
       final deletedUris = <String>[];

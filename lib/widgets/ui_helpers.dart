@@ -14,7 +14,7 @@ void safeUnawaited(Future<void> future) {
           FlutterErrorDetails(
             exception: error,
             stack: stackTrace,
-            library: 'ai_studio_multiple_builder',
+            library: 'ai_studio_multiple_creator',
             context: ErrorDescription('in a fire-and-forget UI action'),
           ),
         );

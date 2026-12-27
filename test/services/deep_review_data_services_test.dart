@@ -1,11 +1,11 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:ai_studio_multiple_builder/models/app_settings.dart';
-import 'package:ai_studio_multiple_builder/models/generation_models.dart';
-import 'package:ai_studio_multiple_builder/services/gemini_api_service.dart';
-import 'package:ai_studio_multiple_builder/services/image_platform_actions.dart';
-import 'package:ai_studio_multiple_builder/services/library_repository.dart';
+import 'package:ai_studio_multiple_creator/models/app_settings.dart';
+import 'package:ai_studio_multiple_creator/models/generation_models.dart';
+import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
+import 'package:ai_studio_multiple_creator/services/image_platform_actions.dart';
+import 'package:ai_studio_multiple_creator/services/library_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';

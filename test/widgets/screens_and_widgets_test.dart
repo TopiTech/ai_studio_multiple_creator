@@ -3,25 +3,25 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:ai_studio_multiple_builder/controllers/workspace_controller.dart';
-import 'package:ai_studio_multiple_builder/main.dart';
-import 'package:ai_studio_multiple_builder/models/app_settings.dart';
-import 'package:ai_studio_multiple_builder/models/generation_models.dart';
-import 'package:ai_studio_multiple_builder/screens/home_screen.dart';
-import 'package:ai_studio_multiple_builder/screens/library_screen.dart';
-import 'package:ai_studio_multiple_builder/screens/settings_screen.dart';
-import 'package:ai_studio_multiple_builder/screens/workspace_screen.dart';
-import 'package:ai_studio_multiple_builder/services/ai_studio_js_bridge.dart';
-import 'package:ai_studio_multiple_builder/services/gemini_api_service.dart';
-import 'package:ai_studio_multiple_builder/services/library_repository.dart';
-import 'package:ai_studio_multiple_builder/services/settings_service.dart';
-import 'package:ai_studio_multiple_builder/services/webview_profile_manager.dart';
-import 'package:ai_studio_multiple_builder/widgets/api_pane_grid.dart';
-import 'package:ai_studio_multiple_builder/widgets/generation_settings_bar.dart';
-import 'package:ai_studio_multiple_builder/widgets/master_prompt_bar.dart';
-import 'package:ai_studio_multiple_builder/widgets/safe_file_image.dart';
-import 'package:ai_studio_multiple_builder/widgets/synchronized_compare_view.dart';
-import 'package:ai_studio_multiple_builder/widgets/ui_helpers.dart';
+import 'package:ai_studio_multiple_creator/controllers/workspace_controller.dart';
+import 'package:ai_studio_multiple_creator/main.dart';
+import 'package:ai_studio_multiple_creator/models/app_settings.dart';
+import 'package:ai_studio_multiple_creator/models/generation_models.dart';
+import 'package:ai_studio_multiple_creator/screens/home_screen.dart';
+import 'package:ai_studio_multiple_creator/screens/library_screen.dart';
+import 'package:ai_studio_multiple_creator/screens/settings_screen.dart';
+import 'package:ai_studio_multiple_creator/screens/workspace_screen.dart';
+import 'package:ai_studio_multiple_creator/services/ai_studio_js_bridge.dart';
+import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
+import 'package:ai_studio_multiple_creator/services/library_repository.dart';
+import 'package:ai_studio_multiple_creator/services/settings_service.dart';
+import 'package:ai_studio_multiple_creator/services/webview_profile_manager.dart';
+import 'package:ai_studio_multiple_creator/widgets/api_pane_grid.dart';
+import 'package:ai_studio_multiple_creator/widgets/generation_settings_bar.dart';
+import 'package:ai_studio_multiple_creator/widgets/master_prompt_bar.dart';
+import 'package:ai_studio_multiple_creator/widgets/safe_file_image.dart';
+import 'package:ai_studio_multiple_creator/widgets/synchronized_compare_view.dart';
+import 'package:ai_studio_multiple_creator/widgets/ui_helpers.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -2722,7 +2722,7 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
-    testWidgets('AiStudioMultipleBuilderApp disposes controller and invokes onDispose callback on unmount', (tester) async {
+    testWidgets('AiStudioMultipleCreatorApp disposes controller and invokes onDispose callback on unmount', (tester) async {
       final controller = WorkspaceController(
         settingsService: SettingsService(),
         libraryRepository: repo,
@@ -2738,7 +2738,7 @@ void main() {
       var onDisposeCalled = false;
 
       await tester.pumpWidget(
-        AiStudioMultipleBuilderApp(
+        AiStudioMultipleCreatorApp(
           controller: controller,
           onDispose: () => onDisposeCalled = true,
         ),
@@ -3324,7 +3324,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('AiStudioMultipleBuilderApp invokes onDispose only once across exit request and widget dispose', (tester) async {
+    testWidgets('AiStudioMultipleCreatorApp invokes onDispose only once across exit request and widget dispose', (tester) async {
       final controller = WorkspaceController(
         settingsService: SettingsService(),
         libraryRepository: repo,
@@ -3337,7 +3337,7 @@ void main() {
 
       var disposeCalls = 0;
       await tester.pumpWidget(
-        AiStudioMultipleBuilderApp(
+        AiStudioMultipleCreatorApp(
           controller: controller,
           onDispose: () async {
             disposeCalls++;
@@ -4476,7 +4476,7 @@ void main() {
 
       bool? tempExistsDuringOnDispose;
       await tester.pumpWidget(
-        AiStudioMultipleBuilderApp(
+        AiStudioMultipleCreatorApp(
           controller: controller,
           onDispose: () async {
             tempExistsDuringOnDispose = File(tempRefPath).existsSync();

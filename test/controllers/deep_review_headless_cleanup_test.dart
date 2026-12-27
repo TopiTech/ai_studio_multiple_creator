@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:ai_studio_multiple_builder/controllers/headless_batch_controller.dart';
-import 'package:ai_studio_multiple_builder/models/app_settings.dart';
+import 'package:ai_studio_multiple_creator/controllers/headless_batch_controller.dart';
+import 'package:ai_studio_multiple_creator/models/app_settings.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 

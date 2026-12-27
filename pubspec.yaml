@@ -1,4 +1,4 @@
-name: ai_studio_multiple_builder
+name: ai_studio_multiple_creator
 description: "Multi-pane Google AI Studio & Gemini API image generation workspace with synchronized review library for Android and Windows."
 publish_to: 'none'
 version: 0.1.0+1

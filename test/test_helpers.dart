@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:ai_studio_multiple_builder/models/app_settings.dart';
-import 'package:ai_studio_multiple_builder/models/generation_models.dart';
-import 'package:ai_studio_multiple_builder/services/gemini_api_service.dart';
-import 'package:ai_studio_multiple_builder/services/library_repository.dart';
-import 'package:ai_studio_multiple_builder/services/settings_service.dart';
+import 'package:ai_studio_multiple_creator/models/app_settings.dart';
+import 'package:ai_studio_multiple_creator/models/generation_models.dart';
+import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
+import 'package:ai_studio_multiple_creator/services/library_repository.dart';
+import 'package:ai_studio_multiple_creator/services/settings_service.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:material_ui/material_ui.dart';

@@ -1,16 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:ai_studio_multiple_builder/controllers/workspace_controller.dart';
-import 'package:ai_studio_multiple_builder/models/app_settings.dart';
-import 'package:ai_studio_multiple_builder/screens/settings_screen.dart';
-import 'package:ai_studio_multiple_builder/screens/workspace_screen.dart';
-import 'package:ai_studio_multiple_builder/services/gemini_api_service.dart';
-import 'package:ai_studio_multiple_builder/services/library_repository.dart';
-import 'package:ai_studio_multiple_builder/services/settings_service.dart';
-import 'package:ai_studio_multiple_builder/services/webview_profile_manager.dart';
-import 'package:ai_studio_multiple_builder/widgets/pane_override_dialog.dart';
-import 'package:ai_studio_multiple_builder/widgets/prompt_library_sheets.dart';
+import 'package:ai_studio_multiple_creator/controllers/workspace_controller.dart';
+import 'package:ai_studio_multiple_creator/models/app_settings.dart';
+import 'package:ai_studio_multiple_creator/screens/settings_screen.dart';
+import 'package:ai_studio_multiple_creator/screens/workspace_screen.dart';
+import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
+import 'package:ai_studio_multiple_creator/services/library_repository.dart';
+import 'package:ai_studio_multiple_creator/services/settings_service.dart';
+import 'package:ai_studio_multiple_creator/services/webview_profile_manager.dart';
+import 'package:ai_studio_multiple_creator/widgets/pane_override_dialog.dart';
+import 'package:ai_studio_multiple_creator/widgets/prompt_library_sheets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';

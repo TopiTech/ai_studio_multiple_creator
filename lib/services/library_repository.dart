@@ -92,7 +92,7 @@ class LibraryRepository {
   });
 
   static const MethodChannel _safExportChannel = MethodChannel(
-    'com.topitech.ai_studio_multiple_builder/saf_export',
+    'com.topitech.ai_studio_multiple_creator/saf_export',
   );
 
   final String? databasePathOverride;

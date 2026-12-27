@@ -10,7 +10,7 @@ namespace {
 void FocusExistingInstance() {
   for (int attempt = 0; attempt < 10; ++attempt) {
     HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW",
-                                  L"ai_studio_multiple_builder");
+                                  L"ai_studio_multiple_creator");
     if (existing != nullptr) {
       if (::IsIconic(existing)) {
         ::ShowWindow(existing, SW_RESTORE);
@@ -37,7 +37,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // window when the user launches the app again.
   ::SetLastError(ERROR_SUCCESS);
   HANDLE single_instance_mutex = ::CreateMutexW(
-      nullptr, TRUE, L"Local\\ai_studio_multiple_builder_instance");
+      nullptr, TRUE, L"Local\\ai_studio_multiple_creator_instance");
   const DWORD mutex_error = ::GetLastError();
   if (single_instance_mutex == nullptr && mutex_error == ERROR_ACCESS_DENIED) {
     FocusExistingInstance();
@@ -71,7 +71,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     FlutterWindow window(project);
     Win32Window::Point origin(10, 10);
     Win32Window::Size size(1280, 720);
-    if (!window.Create(L"ai_studio_multiple_builder", origin, size)) {
+    if (!window.Create(L"ai_studio_multiple_creator", origin, size)) {
       exit_code = EXIT_FAILURE;
     } else {
       window.SetQuitOnClose(true);

@@ -537,7 +537,7 @@ class WorkspaceController extends ChangeNotifier {
             FlutterErrorDetails(
               exception: error,
               stack: stackTrace,
-              library: 'ai_studio_multiple_builder',
+              library: 'ai_studio_multiple_creator',
               context: ErrorDescription('disposing the WebView environment'),
             ),
           );

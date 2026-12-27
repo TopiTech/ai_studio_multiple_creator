@@ -254,7 +254,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ? null
           : AppBar(
               title: const Text(
-                'AI Studio Multiple Builder',
+                'AI Studio Multiple Creator',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
               centerTitle: false,

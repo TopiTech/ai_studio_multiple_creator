@@ -1,4 +1,4 @@
-package com.topitech.ai_studio_multiple_builder
+package com.topitech.ai_studio_multiple_creator
 
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : FlutterActivity() {
     companion object {
         private const val SAF_EXPORT_CHANNEL =
-            "com.topitech.ai_studio_multiple_builder/saf_export"
+            "com.topitech.ai_studio_multiple_creator/saf_export"
         private const val GENERATED_IMAGES_DIR = "generated_images"
         private const val MAX_FILE_NAME_LENGTH = 200
         private const val MAX_INLINE_WRITE_BYTES = 10 * 1024 * 1024
