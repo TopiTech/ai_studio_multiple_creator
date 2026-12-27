@@ -1,4 +1,4 @@
-# AI Studio Multiple Builder
+# AI Studio Multiple Creator
 
 Google AI Studio を **最大4画面同時に展開** し、同一プロンプト・参照画像の一斉投入と生成画像の精査比較を **Android / Windows の両方** で行える Flutter アプリケーションです。
 
