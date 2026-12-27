@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -106,14 +107,20 @@ class ImagePlatformActions {
     return file;
   }
 
+  static const Duration _clipboardTimeout = Duration(seconds: 5);
+
   Future<Uint8List> _readValidatedImageBytes(String filePath) async {
     final file = await _validateRegularImageFile(filePath);
-    final bytes = await file.readAsBytes();
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in file.openRead()) {
+      if (builder.length + chunk.length > maxImageFileBytes) {
+        throw StateError('画像サイズが上限 (50MB) を超えています');
+      }
+      builder.add(chunk);
+    }
+    final bytes = builder.takeBytes();
     if (bytes.isEmpty) {
       throw StateError('画像ファイルが空です');
-    }
-    if (bytes.length > maxImageFileBytes) {
-      throw StateError('画像サイズが上限 (50MB) を超えています');
     }
     return bytes;
   }
@@ -159,7 +166,7 @@ class ImagePlatformActions {
     if (reader != null) {
       return reader();
     }
-    return Pasteboard.image;
+    return Pasteboard.image.timeout(_clipboardTimeout);
   }
 
   Future<List<String>> readClipboardFilePaths() async {
@@ -167,7 +174,7 @@ class ImagePlatformActions {
     if (reader != null) {
       return reader();
     }
-    return Pasteboard.files();
+    return Pasteboard.files().timeout(_clipboardTimeout);
   }
 
   Future<String?> _resolveDefaultDownloadsDirectory() async {
@@ -192,7 +199,7 @@ class ImagePlatformActions {
   }
 
   static final RegExp _invalidFileNameChars = RegExp(
-    r'[\x00-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069<>:"/\\|?*]',
+    r'[\x00-\x1F\x7F-\x9F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF<>:"/\\|?*]',
   );
   static final RegExp _trailingDotsOrSpaces = RegExp(r'[. ]+$');
   static final RegExp _safeExtensionPattern = RegExp(r'^\.[A-Za-z0-9]{1,8}$');

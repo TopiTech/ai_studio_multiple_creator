@@ -51,41 +51,160 @@ function __aiStudioIsAncestorSrOnlyOrHiddenBox(node, style) {
   return __aiStudioIsVisuallyHiddenClassOrStyle(node, style);
 }
 
-function isVisible(el) {
+function isVisible(el, visCache) {
   if (!el || !el.isConnected) return false;
-  if (el.hidden) return false;
+  if (visCache && visCache.has(el)) return visCache.get(el);
+  const walked = [];
+  const store = (v) => {
+    if (visCache) {
+      visCache.set(el, v);
+      if (v) {
+        for (const ancestor of walked) {
+          visCache.set(ancestor, true);
+        }
+      }
+    }
+    return v;
+  };
+  if (el.hidden) return store(false);
   const viewportHidden = __aiStudioIsViewportHidden();
   const style = window.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-    return false;
+    return store(false);
   }
   if (__aiStudioIsVisuallyHiddenClassOrStyle(el, style)) {
-    return false;
+    return store(false);
   }
   if (viewportHidden && __aiStudioIsSrOnlyOrExplicitZero(el, style)) {
-    return false;
+    return store(false);
   }
   let cur = el.parentElement;
   while (cur && cur !== document.documentElement) {
-    if (cur.hidden) return false;
+    if (visCache && visCache.has(cur)) {
+      if (!visCache.get(cur)) return store(false);
+      break;
+    }
+    if (cur.hidden) {
+      if (visCache) visCache.set(cur, false);
+      return store(false);
+    }
     const parentStyle = window.getComputedStyle(cur);
     if (
       parentStyle.display === 'none' ||
       parentStyle.visibility === 'hidden' ||
-      parentStyle.opacity === '0'
+      parentStyle.opacity === '0' ||
+      __aiStudioIsAncestorSrOnlyOrHiddenBox(cur, parentStyle)
     ) {
-      return false;
+      if (visCache) visCache.set(cur, false);
+      return store(false);
     }
-    if (__aiStudioIsAncestorSrOnlyOrHiddenBox(cur, parentStyle)) {
-      return false;
-    }
+    walked.push(cur);
     cur = cur.parentElement;
   }
   if (viewportHidden) {
-    return true;
+    return store(true);
   }
   const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
+  return store(rect.width > 0 && rect.height > 0);
+}
+
+function __aiStudioGetCleanText(el) {
+  if (!el) return '';
+  const parts = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const t = (node.nodeValue || '').trim();
+      if (t) parts.push(t);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
+    const cls = typeof node.className === 'string' ? node.className : '';
+    if (cls.includes('material-icons') || cls.includes('material-symbols')) return;
+    for (const child of node.childNodes) {
+      walk(child);
+    }
+  };
+  walk(el);
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function __aiStudioIsStopButtonText(btn) {
+  if (!btn) return false;
+  const aria = (btn.getAttribute && btn.getAttribute('aria-label')) || '';
+  if (__aiStudioMatchesStopText(aria)) return true;
+  const cleanTxt = __aiStudioGetCleanText(btn).toLowerCase();
+  if (cleanTxt) {
+    return __aiStudioMatchesStopText(cleanTxt);
+  }
+  const rawTxt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  return rawTxt === 'stop_circle' || __aiStudioMatchesStopText(rawTxt);
+}
+
+function __aiStudioEnqueuePaneAction(fn) {
+  const prev = window.__aiStudioPaneActionQueue || Promise.resolve();
+  const task = prev.catch(() => {}).then(fn);
+  window.__aiStudioPaneActionQueue = task;
+  return task;
+}
+
+function __aiStudioEnsureAbortRegistry() {
+  if (typeof window.__aiStudioMultiAbortBroadcast !== 'function') {
+    window.__aiStudioMultiAbortBroadcast = (epoch) => {
+      if (typeof epoch !== 'number') return;
+      if (!(window.__aiStudioMultiAbortedEpochs instanceof Set)) {
+        window.__aiStudioMultiAbortedEpochs = new Set();
+      }
+      window.__aiStudioMultiAbortedEpochs.add(epoch);
+      while (window.__aiStudioMultiAbortedEpochs.size > 100) {
+        const oldest = window.__aiStudioMultiAbortedEpochs.values().next().value;
+        if (oldest === undefined) break;
+        window.__aiStudioMultiAbortedEpochs.delete(oldest);
+      }
+      if (
+        typeof window.__aiStudioMultiBroadcastEpoch !== 'number' ||
+        epoch > window.__aiStudioMultiBroadcastEpoch
+      ) {
+        window.__aiStudioMultiBroadcastEpoch = epoch;
+      }
+    };
+  }
+  if (typeof window.__aiStudioMultiAbortRunSettings !== 'function') {
+    window.__aiStudioMultiAbortRunSettings = (epoch) => {
+      if (typeof epoch !== 'number') return;
+      if (!(window.__aiStudioAbortedRunSettingsEpochs instanceof Set)) {
+        window.__aiStudioAbortedRunSettingsEpochs = new Set();
+      }
+      window.__aiStudioAbortedRunSettingsEpochs.add(epoch);
+      while (window.__aiStudioAbortedRunSettingsEpochs.size > 100) {
+        const oldest = window.__aiStudioAbortedRunSettingsEpochs.values().next().value;
+        if (oldest === undefined) break;
+        window.__aiStudioAbortedRunSettingsEpochs.delete(oldest);
+      }
+      if (
+        typeof window.__aiStudioRunSettingsEpoch !== 'number' ||
+        epoch > window.__aiStudioRunSettingsEpoch
+      ) {
+        window.__aiStudioRunSettingsEpoch = epoch;
+      }
+    };
+  }
+}
+
+const __AI_STUDIO_NON_GEN_STOP_SCOPE =
+  'ms-run-settings, ms-navbar, header, nav, mat-dialog-container, .cdk-overlay-container, ms-attachment, ms-attachment-preview';
+const __AI_STUDIO_GEN_STOP_SCOPE =
+  'ms-run-button, run-button, ms-prompt-input-wrapper, ms-prompt-box, ms-chat-turn';
+
+function __aiStudioIsExcludedStopCandidate(el) {
+  if (!el || !el.closest) return false;
+  try {
+    return Boolean(el.closest(__AI_STUDIO_NON_GEN_STOP_SCOPE));
+  } catch (_) {
+    return false;
+  }
 }
 
 function __aiStudioMatchesStopText(text) {
@@ -103,6 +222,7 @@ function __aiStudioMatchesResetOrCloseText(text) {
 
 function __aiStudioIsStopButtonElement(el) {
   if (!el || el.nodeType !== 1) return false;
+  if (__aiStudioIsExcludedStopCandidate(el)) return false;
   try {
     if (el.matches && el.matches('ms-stop-button, button.stop-button')) {
       return true;
@@ -119,8 +239,9 @@ function __aiStudioIsStopButtonElement(el) {
 function __aiStudioFindVisibleStopButtons(root = document) {
   const found = [];
   const seen = new Set();
+  const visCache = new Map();
   const add = (el) => {
-    if (!el || seen.has(el) || !isVisible(el)) return;
+    if (!el || seen.has(el) || __aiStudioIsExcludedStopCandidate(el) || !isVisible(el, visCache)) return;
     seen.add(el);
     found.push(el);
   };
@@ -128,10 +249,23 @@ function __aiStudioFindVisibleStopButtons(root = document) {
     root.querySelectorAll('ms-stop-button, button.stop-button').forEach(add);
   } catch (_) {}
   try {
-    const candidates = root.querySelectorAll('button[aria-label], [role="button"][aria-label]');
-    for (const el of candidates) {
-      if (__aiStudioMatchesStopText(el.getAttribute('aria-label'))) {
-        add(el);
+    const scopeNodes = root.querySelectorAll(__AI_STUDIO_GEN_STOP_SCOPE);
+    if (scopeNodes && scopeNodes.length > 0) {
+      for (const scopeNode of scopeNodes) {
+        if (__aiStudioIsExcludedStopCandidate(scopeNode)) continue;
+        const candidates = scopeNode.querySelectorAll('button[aria-label], [role="button"][aria-label]');
+        for (const el of candidates) {
+          if (__aiStudioMatchesStopText(el.getAttribute('aria-label'))) {
+            add(el);
+          }
+        }
+      }
+    } else {
+      const candidates = root.querySelectorAll('button[aria-label], [role="button"][aria-label]');
+      for (const el of candidates) {
+        if (__aiStudioMatchesStopText(el.getAttribute('aria-label'))) {
+          add(el);
+        }
       }
     }
   } catch (_) {}
@@ -148,7 +282,10 @@ function __aiStudioNodeContainsStopButton(node) {
     if (node.querySelectorAll) {
       const labeled = node.querySelectorAll('button[aria-label], [role="button"][aria-label]');
       for (const el of labeled) {
-        if (__aiStudioMatchesStopText(el.getAttribute('aria-label'))) {
+        if (
+          !__aiStudioIsExcludedStopCandidate(el) &&
+          __aiStudioMatchesStopText(el.getAttribute('aria-label'))
+        ) {
           return true;
         }
       }
@@ -176,14 +313,12 @@ function __aiStudioImageSrcKey(img) {
     window.__aiStudioMultiSrcHashCache = new WeakMap();
   }
   const cache = window.__aiStudioMultiSrcHashCache;
-  const head = src.slice(0, 64);
-  const tail = src.slice(-64);
   const cached = cache.get(img);
-  if (cached && cached.length === len && cached.head === head && cached.tail === tail) {
+  if (cached && cached.src === src) {
     return cached.hash;
   }
   const hash = hashKey(src);
-  cache.set(img, { length: len, head, tail, hash });
+  cache.set(img, { src, hash });
   return hash;
 }
 
@@ -245,12 +380,15 @@ function __aiStudioScanErrorBanners(root = document) {
     '.cdk-overlay-container [role="status"]'
   ];
   const http429Re =
-    /(?:^|[\s:(\[])(?:http\s+|status\s+|code\s+|error\s+)?429(?:$|[\s:)\],.])/i;
+    /(?:^|[\s:(\["'])(?:http\s+|status\s+|code\s+|error\s+|too\s+many\s+|rate\s+|quota\s+)?429(?:$|[\s:)\],."'])/i;
+  const contextual429Re =
+    /(?:http|status|code|error|too\s+many|rate|quota)[^0-9]{0,16}429(?:$|[\s:)\],."'])|429\s+(?:too\s+many|rate|quota|error|resource)/i;
   const maxScanChars = 2000;
   let rateLimited = false;
   let rateLimitText = null;
   let errorText = null;
   for (const s of alertSelectors) {
+    const isStatusOnly = s.includes('[role="status"]');
     try {
       const nodes = root.querySelectorAll(s);
       for (const node of nodes) {
@@ -259,7 +397,10 @@ function __aiStudioScanErrorBanners(root = document) {
         if (!fullTxt) continue;
         const txt = fullTxt.length > maxScanChars ? fullTxt.slice(0, maxScanChars) : fullTxt;
         const lower = txt.toLowerCase();
-        if (http429Re.test(lower)) {
+        const matches429 = isStatusOnly
+          ? contextual429Re.test(lower)
+          : http429Re.test(lower);
+        if (matches429) {
           rateLimited = true;
           rateLimitText = txt;
           errorText = txt;

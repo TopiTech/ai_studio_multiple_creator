@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
 import '../models/app_settings.dart';
+import '../utils/text_utils.dart';
 
 Future<void> showPaneOverrideDialog(
   BuildContext context, {
@@ -42,8 +43,11 @@ class _PaneOverrideDialogState extends State<_PaneOverrideDialog> {
     super.initState();
     final ctrl = widget.controller;
     final initial = ctrl.paneOverrideForPane(widget.paneIndex);
-    final rawModel = initial?.modelId?.trim();
-    _selectedModel = (rawModel == null || rawModel.isEmpty) ? null : rawModel;
+    final rawModel = initial?.modelId;
+    final normalizedModel = rawModel == null
+        ? ''
+        : AppSettings.normalizeModelId(rawModel);
+    _selectedModel = normalizedModel.isEmpty ? null : normalizedModel;
     final isCustomBaseModel =
         ctrl.mode == WorkspaceMode.api &&
         ctrl.settings.activeModelPreset == null;
@@ -97,14 +101,25 @@ class _PaneOverrideDialogState extends State<_PaneOverrideDialog> {
       _errorText = null;
     });
     try {
-      await controller.setPaneGenerationOverride(widget.paneIndex, override);
+      final ok = await controller.setPaneGenerationOverride(
+        widget.paneIndex,
+        override,
+      );
       if (!mounted) return;
+      if (!ok) {
+        setState(() {
+          _isSaving = false;
+          _errorText =
+              controller.lastGlobalNotice ?? 'ペイン個別設定の更新を実行できませんでした。';
+        });
+        return;
+      }
       Navigator.of(context).pop();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _isSaving = false;
-        _errorText = 'ペイン個別設定の更新に失敗しました: $e';
+        _errorText = 'ペイン個別設定の更新に失敗しました: ${sanitizeErrorForUi(e)}';
       });
     }
   }
@@ -310,7 +325,7 @@ class _PaneOverrideDialogState extends State<_PaneOverrideDialog> {
                           child: Text(
                             isEffectiveCustomModel
                                 ? '共通設定 (モデル既定)'
-                                : '共通設定 (${resolvedPreset.normalizeThinkingLevel(baseThink).label})',
+                                : '共通設定 (${resolvedPreset.normalizeThinkingLevelOrNull(baseThink)?.label ?? '非対応'})',
                           ),
                         ),
                         for (final level in availableThinking)
@@ -355,7 +370,13 @@ class _PaneOverrideDialogState extends State<_PaneOverrideDialog> {
                           thinkingLevel: thinkingLocked ? null : safeThink,
                         ),
                       ),
-                child: const Text('適用'),
+                child: _isSaving
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('適用'),
               ),
             ],
           );

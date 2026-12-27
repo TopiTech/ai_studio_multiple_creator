@@ -34,13 +34,11 @@ class ReferenceImageCompressor {
   }) async {
     final resultPort = ReceivePort();
     final errorPort = ReceivePort();
-    final exitPort = ReceivePort();
     final completer = Completer<CompressedReferencePayload?>();
     Isolate? isolate;
     Timer? timer;
     StreamSubscription<Object?>? resultSub;
     StreamSubscription<Object?>? errorSub;
-    StreamSubscription<Object?>? exitSub;
 
     void finish(CompressedReferencePayload? value) {
       if (!completer.isCompleted) {
@@ -54,6 +52,9 @@ class ReferenceImageCompressor {
       }
     }
 
+    // Both Isolate.exit(resultPort.sendPort, result) and onExit deliver onto
+    // the same FIFO ReceivePort, so the result message always arrives before
+    // the termination null notification (eliminating cross-port exit races).
     resultSub = resultPort.listen((message) {
       if (message is CompressedReferencePayload || message == null) {
         finish(message is CompressedReferencePayload ? message : null);
@@ -71,16 +72,13 @@ class ReferenceImageCompressor {
         finishError(StateError('Isolate error'), StackTrace.current);
       }
     });
-    exitSub = exitPort.listen((_) {
-      finish(null);
-    });
 
     try {
       isolate = await Isolate.spawn<_IsolateRequest>(
         _compressIsolateEntry,
         _IsolateRequest(sendPort: resultPort.sendPort, args: args),
         onError: errorPort.sendPort,
-        onExit: exitPort.sendPort,
+        onExit: resultPort.sendPort,
         errorsAreFatal: true,
       );
       timer = Timer(timeout, () {
@@ -95,10 +93,8 @@ class ReferenceImageCompressor {
       timer?.cancel();
       await resultSub.cancel();
       await errorSub.cancel();
-      await exitSub.cancel();
       resultPort.close();
       errorPort.close();
-      exitPort.close();
       if (!completer.isCompleted) {
         isolate?.kill(priority: Isolate.immediate);
       }
@@ -107,7 +103,7 @@ class ReferenceImageCompressor {
 
   static void _compressIsolateEntry(_IsolateRequest request) {
     final result = _compressInIsolate(request.args);
-    request.sendPort.send(result);
+    Isolate.exit(request.sendPort, result);
   }
 
   static Future<CompressedReferencePayload> maybeCompress({
@@ -158,6 +154,7 @@ class ReferenceImageCompressor {
     if (info is img.TiffInfo) {
       for (final image in info.images) {
         if (image.bitsPerSample > 8 ||
+            image.samplesPerPixel > 4 ||
             image.sampleFormat == img.TiffFormat.float) {
           return true;
         }
@@ -207,20 +204,31 @@ class ReferenceImageCompressor {
       }
 
       final decoded = decoder.decode(args.bytes, frame: 0);
-      if (decoded == null) {
+      if (decoded == null || decoded.width <= 0 || decoded.height <= 0) {
+        return null;
+      }
+      // Re-verify actual decoded frame dimensions against header-derived cap.
+      if (decoded.width > pixelCap ||
+          decoded.height > pixelCap ||
+          decoded.width > pixelCap ~/ decoded.height) {
         return null;
       }
 
-      var current = img.bakeOrientation(decoded);
-      final longestSide = current.width > current.height
-          ? current.width
-          : current.height;
+      final orientation = decoded.exif.imageIfd.hasOrientation
+          ? decoded.exif.imageIfd.orientation
+          : null;
+      final longestSide = decoded.width > decoded.height
+          ? decoded.width
+          : decoded.height;
       final needsResize = longestSide > args.maxDimension;
 
       if (!needsResize && !needsSizeReduction) {
         return null;
       }
 
+      // Resize before baking EXIF orientation to avoid copying a full-resolution
+      // buffer on rotated or unrotated large images.
+      var current = decoded;
       if (needsResize) {
         final int targetWidth;
         final int targetHeight;
@@ -241,6 +249,10 @@ class ReferenceImageCompressor {
           height: targetHeight,
           interpolation: img.Interpolation.average,
         );
+      }
+      if (orientation != null && orientation != 1) {
+        current.exif.imageIfd.orientation = orientation;
+        current = img.bakeOrientation(current);
       }
 
       final hasAlpha = _hasEffectiveTransparency(current);

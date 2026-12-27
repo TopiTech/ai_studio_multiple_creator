@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../utils/text_utils.dart';
+
 /// Defensive parsing helpers shared across data models.
 class ModelParseUtils {
   const ModelParseUtils._();
@@ -146,12 +148,10 @@ class PaneGenerationOverride {
   final ImageResolution? imageResolution;
   final ThinkingLevel? thinkingLevel;
 
-  bool get isEmpty {
-    final trimmedModel = modelId?.trim() ?? '';
-    return trimmedModel.isEmpty &&
-        imageResolution == null &&
-        thinkingLevel == null;
-  }
+  bool get isEmpty =>
+      _normalizedModelIdForEquality == null &&
+      imageResolution == null &&
+      thinkingLevel == null;
 
   PaneGenerationOverride copyWith({
     String? modelId,
@@ -161,8 +161,18 @@ class PaneGenerationOverride {
     ThinkingLevel? thinkingLevel,
     bool clearThinkingLevel = false,
   }) {
+    final candidateModel = clearModelId ? null : (modelId ?? this.modelId);
+    final normalizedModel = candidateModel == null
+        ? null
+        : AppSettings.normalizeModelId(candidateModel);
+    final validModel =
+        normalizedModel != null &&
+            normalizedModel.isNotEmpty &&
+            AppSettings.isValidModelId(normalizedModel)
+        ? normalizedModel
+        : null;
     return PaneGenerationOverride(
-      modelId: clearModelId ? null : (modelId ?? this.modelId),
+      modelId: validModel,
       imageResolution: clearImageResolution
           ? null
           : (imageResolution ?? this.imageResolution),
@@ -314,11 +324,15 @@ class GeminiImageModelPreset {
         : supportedResolutions.first;
   }
 
-  ThinkingLevel normalizeThinkingLevel(ThinkingLevel value) {
-    if (supportedThinkingLevels.isEmpty) return ThinkingLevel.high;
+  ThinkingLevel? normalizeThinkingLevelOrNull(ThinkingLevel value) {
+    if (supportedThinkingLevels.isEmpty) return null;
     return supportedThinkingLevels.contains(value)
         ? value
         : supportedThinkingLevels.first;
+  }
+
+  ThinkingLevel normalizeThinkingLevel(ThinkingLevel value) {
+    return normalizeThinkingLevelOrNull(value) ?? ThinkingLevel.high;
   }
 
   String? thinkingApiValue(ThinkingLevel value) {
@@ -450,6 +464,8 @@ class SelectorConfig {
 
   static const int maxSelectorsPerList = 64;
   static const int maxSelectorLength = 512;
+  static const int maxRawJsonLength = 256 * 1024;
+  static final RegExp _selectorControlChars = RegExp(r'[\x00-\x1F\x7F]');
 
   static const List<String> defaultRunSettingsPanelSelectors = [
     'ms-run-settings:not(button):not([role="button"])',
@@ -629,6 +645,9 @@ class SelectorConfig {
   }
 
   static SelectorConfig tryParseJson(String raw) {
+    if (raw.length > maxRawJsonLength) {
+      throw const FormatException('Selector JSON exceeds maximum allowed size');
+    }
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Root JSON must be an object');
@@ -652,6 +671,9 @@ class SelectorConfig {
   };
 
   static SelectorConfig tryParseStrictJson(String raw) {
+    if (raw.length > maxRawJsonLength) {
+      throw const FormatException('セレクタ JSON が上限サイズ (256KB) を超えています。');
+    }
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('ルート JSON はオブジェクト ({...}) である必要があります。');
@@ -684,6 +706,9 @@ class SelectorConfig {
           throw FormatException('"$key" には空でない文字列のみ指定してください。');
         }
         final trimmed = item.trim();
+        if (_selectorControlChars.hasMatch(trimmed)) {
+          throw FormatException('"$key" のセレクタに制御文字は使用できません。');
+        }
         if (trimmed.length > maxSelectorLength) {
           throw FormatException(
             '"$key" の各セレクタは最大 $maxSelectorLength 文字までです。',
@@ -843,7 +868,7 @@ class AppSettings {
   ];
 
   static final RegExp _controlOrWhitespacePattern = RegExp(
-    r'[\x00-\x20\x7F\u0080-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]',
+    r'[\x00-\x20\x7F\u0080-\u009F\u00A0\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\u3000\uFEFF]',
   );
   static final RegExp _trailingDotsPattern = RegExp(r'\.+$');
   static final RegExp _printableAsciiPattern = RegExp(r'^[\x20-\x7E]+$');
@@ -856,24 +881,59 @@ class AppSettings {
   static const int maxAccountLabelLength = 64;
   static const int maxApiSystemInstructionLength = 8000;
 
-  static String _truncateUtf16Safely(String raw, int maxCodeUnits) {
-    if (raw.length <= maxCodeUnits) return raw;
-    var end = maxCodeUnits;
-    // Do not split a UTF-16 surrogate pair.
-    if (end > 0 && end < raw.length) {
-      final prev = raw.codeUnitAt(end - 1);
-      if (prev >= 0xD800 && prev <= 0xDBFF) {
-        end -= 1;
-      }
-    }
-    return raw.substring(0, end);
-  }
-
   static String normalizeAccountLabel(String raw) =>
-      _truncateUtf16Safely(raw, maxAccountLabelLength);
+      truncateUtf16Safely(raw, maxAccountLabelLength);
 
   static String normalizeApiSystemInstruction(String raw) =>
-      _truncateUtf16Safely(raw, maxApiSystemInstructionLength);
+      truncateUtf16Safely(raw, maxApiSystemInstructionLength);
+
+  /// Returns true only for Gemini 2.5 Flash text models that accept
+  /// `thinkingConfig.thinkingBudget = 0` (excluding image, TTS, and audio variants).
+  static bool supportsThinkingBudgetZero(String rawModelId) {
+    final normalized = normalizeModelId(rawModelId).toLowerCase();
+    if (!normalized.startsWith('gemini-2.5-flash')) return false;
+    if (normalized.contains('-image') ||
+        normalized.contains('-tts') ||
+        normalized.contains('-audio') ||
+        normalized.contains('-live')) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Parses [rawUrl] while rejecting backslashes, control/whitespace chars,
+  /// raw `@` userinfo in authority, and percent signs inside the host.
+  static Uri? tryParseStrictHttpOrHttpsUri(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('\\') ||
+        _controlOrWhitespacePattern.hasMatch(trimmed)) {
+      return null;
+    }
+    final schemeSep = trimmed.indexOf('://');
+    if (schemeSep > 0) {
+      final afterScheme = trimmed.substring(schemeSep + 3);
+      final queryOrFrag = afterScheme.indexOf(RegExp(r'[?#]'));
+      final authorityAndPath = queryOrFrag == -1
+          ? afterScheme
+          : afterScheme.substring(0, queryOrFrag);
+      final pathStart = authorityAndPath.indexOf('/');
+      final rawAuthority = pathStart == -1
+          ? authorityAndPath
+          : authorityAndPath.substring(0, pathStart);
+      if (rawAuthority.contains('@')) return null;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'https' && scheme != 'http') return null;
+    if (uri.userInfo.isNotEmpty ||
+        uri.authority.contains('@') ||
+        uri.host.contains('%')) {
+      return null;
+    }
+    return uri;
+  }
 
   static String canonicalHost(String host) =>
       host.trim().toLowerCase().replaceFirst(_trailingDotsPattern, '');
@@ -1125,7 +1185,11 @@ class AppSettings {
           growable: false,
         ),
       );
-    } catch (_) {
+    } catch (e) {
+      debugPrint(
+        'AppSettings: failed to decode paneGenerationOverrides '
+        '(${e.runtimeType})',
+      );
       return defaultPaneGenerationOverrides;
     }
   }

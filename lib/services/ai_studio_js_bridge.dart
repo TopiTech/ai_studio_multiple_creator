@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/app_settings.dart';
+import '../utils/text_utils.dart';
 
 class JsCallPayload {
   const JsCallPayload({
@@ -48,10 +49,7 @@ class AiStudioJsBridge {
 
   static final Map<String, String> _assetCache = {};
 
-  static bool get _canUseLocalFileFallback =>
-      !kReleaseMode &&
-      !kIsWeb &&
-      Platform.environment['FLUTTER_TEST'] == 'true';
+  static bool get _canUseLocalFileFallback => isFlutterTestEnvironment;
 
   /// Preloads all JS bridge templates via Flutter's [AssetBundle] (defaults to
   /// [rootBundle]) so Android/Windows packaged assets are ready synchronously.
@@ -207,6 +205,9 @@ class AiStudioJsBridge {
     required SelectorConfig selectors,
     required bool autoSubmit,
     int extraSubmitDelayMs = 0,
+    String? preEncodedFilesJson,
+    int? submitEpoch,
+    bool isBatch = false,
   }) {
     final body = buildBroadcastFunctionBody(
       prompt: prompt,
@@ -214,6 +215,9 @@ class AiStudioJsBridge {
       selectors: selectors,
       autoSubmit: autoSubmit,
       extraSubmitDelayMs: extraSubmitDelayMs,
+      preEncodedFilesJson: preEncodedFilesJson,
+      submitEpoch: submitEpoch,
+      isBatch: isBatch,
     );
     return '(async function() {\n$body\n})();\n';
   }
@@ -255,6 +259,9 @@ class AiStudioJsBridge {
               '  }\n'
               '  window.__aiStudioMultiDebounceFirstAt = null;\n'
               '  window.__aiStudioMultiDebouncePending = false;\n'
+              '  if (typeof window.__aiStudioMultiClearPendingLoads === "function") {\n'
+              '    window.__aiStudioMultiClearPendingLoads();\n'
+              '  }\n'
         : '';
     return '(function() {\n'
         '$utilsTemplate\n'
@@ -273,6 +280,7 @@ class AiStudioJsBridge {
     String? thinkingLevel,
     String? aspectRatio,
     int readyTimeoutMs = 4000,
+    int? settingsEpoch,
   }) {
     final clampedReadyTimeoutMs = readyTimeoutMs.clamp(
       minApplyRunSettingsReadyTimeoutMs,
@@ -285,6 +293,7 @@ class AiStudioJsBridge {
       'aspectRatio': aspectRatio,
       'readyTimeoutMs': clampedReadyTimeoutMs,
       'totalTimeoutMs': clampedReadyTimeoutMs + applyRunSettingsJsOverheadMs,
+      if (settingsEpoch != null) 'settingsEpoch': settingsEpoch,
     });
     final utilsTemplate = _template(domUtilsAssetPath);
     final template = _template(applyRunSettingsAssetPath);
@@ -297,6 +306,7 @@ class AiStudioJsBridge {
     String? thinkingLevel,
     String? aspectRatio,
     int readyTimeoutMs = 4000,
+    int? settingsEpoch,
   }) {
     final body = buildApplyRunSettingsFunctionBody(
       selectors: selectors,
@@ -304,6 +314,7 @@ class AiStudioJsBridge {
       thinkingLevel: thinkingLevel,
       aspectRatio: aspectRatio,
       readyTimeoutMs: readyTimeoutMs,
+      settingsEpoch: settingsEpoch,
     );
     return '(async function() {\n$body\n})();\n';
   }

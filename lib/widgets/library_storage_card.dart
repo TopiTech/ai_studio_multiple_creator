@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
+import '../utils/text_utils.dart';
 import 'ui_helpers.dart';
 
 class LibraryStorageCard extends StatefulWidget {
@@ -76,7 +77,7 @@ class _LibraryStorageCardState extends State<LibraryStorageCard> {
       }
     } catch (e) {
       if (mounted && seq == _loadSeq) {
-        setState(() => _error = '集計エラー: $e');
+        setState(() => _error = '集計エラー: ${sanitizeErrorForUi(e)}');
       }
     } finally {
       if (mounted && seq == _loadSeq) {
@@ -135,6 +136,7 @@ class _LibraryStorageCardState extends State<LibraryStorageCard> {
       if (!mounted || !identical(widget.controller, mutatingController)) {
         return;
       }
+      setState(() => _stats = null);
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
           content: Text(
@@ -148,9 +150,11 @@ class _LibraryStorageCardState extends State<LibraryStorageCard> {
       if (!mounted || !identical(widget.controller, mutatingController)) {
         return;
       }
-      ScaffoldMessenger.maybeOf(
-        context,
-      )?.showSnackBar(SnackBar(content: Text('却下画像の削除に失敗しました: $e')));
+      setState(() => _stats = null);
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('却下画像の削除に失敗しました: ${sanitizeErrorForUi(e)}')),
+      );
+      await _refreshStats(force: true);
     } finally {
       if (mounted && identical(widget.controller, mutatingController)) {
         setState(() => _isMutating = false);
@@ -206,6 +210,7 @@ class _LibraryStorageCardState extends State<LibraryStorageCard> {
       if (!mounted || !identical(widget.controller, mutatingController)) {
         return;
       }
+      setState(() => _stats = null);
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
           content: Text(
@@ -219,9 +224,11 @@ class _LibraryStorageCardState extends State<LibraryStorageCard> {
       if (!mounted || !identical(widget.controller, mutatingController)) {
         return;
       }
-      ScaffoldMessenger.maybeOf(
-        context,
-      )?.showSnackBar(SnackBar(content: Text('クリーンアップに失敗しました: $e')));
+      setState(() => _stats = null);
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('クリーンアップに失敗しました: ${sanitizeErrorForUi(e)}')),
+      );
+      await _refreshStats(force: true);
     } finally {
       if (mounted && identical(widget.controller, mutatingController)) {
         setState(() => _isMutating = false);

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controllers/workspace_controller.dart';
@@ -16,6 +17,9 @@ void _registerGlobalErrorHandlers() {
     debugPrint(
       'FlutterError (${details.exception.runtimeType}) in ${details.library ?? 'unknown'}',
     );
+    if (kDebugMode) {
+      FlutterError.presentError(details);
+    }
   };
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
     debugPrint('Uncaught platform error (${error.runtimeType})');
@@ -193,8 +197,11 @@ class AiStudioMultipleCreatorApp extends StatefulWidget {
 
 class _AiStudioMultipleCreatorAppState
     extends State<AiStudioMultipleCreatorApp> {
+  static const Duration _exitTeardownTimeout = Duration(seconds: 10);
+
   late final AppLifecycleListener _lifecycleListener;
-  bool _onDisposeRan = false;
+  Future<void>? _onDisposeFuture;
+  Future<AppExitResponse>? _exitFuture;
   bool _controllerDisposed = false;
 
   @override
@@ -205,14 +212,14 @@ class _AiStudioMultipleCreatorAppState
     );
   }
 
-  Future<void> _runOnDisposeOnce() async {
-    if (_onDisposeRan) return;
-    _onDisposeRan = true;
-    try {
-      await widget.onDispose?.call();
-    } catch (error) {
-      debugPrint('App onDispose failed (${error.runtimeType})');
-    }
+  Future<void> _runOnDisposeOnce() {
+    return _onDisposeFuture ??= () async {
+      try {
+        await widget.onDispose?.call();
+      } catch (error) {
+        debugPrint('App onDispose failed (${error.runtimeType})');
+      }
+    }();
   }
 
   void _disposeControllerOnce() {
@@ -225,17 +232,25 @@ class _AiStudioMultipleCreatorAppState
     }
   }
 
-  Future<AppExitResponse> _handleExitRequested() async {
-    // Cancel active work and remove managed temp files before closing DB and
-    // WebView environments, without disposing the ChangeNotifier while
-    // HomeScreen is still mounted.
-    try {
-      await widget.controller.prepareForExit();
-    } catch (error) {
-      debugPrint('Controller prepareForExit failed (${error.runtimeType})');
-    }
-    await _runOnDisposeOnce();
-    return AppExitResponse.exit;
+  Future<AppExitResponse> _handleExitRequested() {
+    // Share a single teardown future so rapid repeated close requests wait for
+    // the in-flight cleanup instead of returning exit early.
+    return _exitFuture ??= () async {
+      // Cancel active work and remove managed temp files before closing DB and
+      // WebView environments, without disposing the ChangeNotifier while
+      // HomeScreen is still mounted.
+      try {
+        await widget.controller.prepareForExit().timeout(_exitTeardownTimeout);
+      } catch (error) {
+        debugPrint('Controller prepareForExit failed (${error.runtimeType})');
+      }
+      try {
+        await _runOnDisposeOnce().timeout(_exitTeardownTimeout);
+      } catch (error) {
+        debugPrint('App exit teardown timed out (${error.runtimeType})');
+      }
+      return AppExitResponse.exit;
+    }();
   }
 
   @override

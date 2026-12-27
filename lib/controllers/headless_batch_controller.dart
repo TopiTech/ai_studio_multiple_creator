@@ -8,6 +8,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import '../models/app_settings.dart';
 import '../models/generation_models.dart';
 import '../services/ai_studio_js_bridge.dart';
+import '../utils/text_utils.dart';
 
 String _encodeBatchJsonPayload(List<Map<String, String>> payloads) =>
     jsonEncode(payloads);
@@ -101,9 +102,7 @@ class HeadlessBatchController extends ChangeNotifier {
   static const int _maxNoticeErrorLength = 120;
 
   static String _truncateNoticeText(String text) {
-    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (normalized.length <= _maxNoticeErrorLength) return normalized;
-    return '${normalized.substring(0, _maxNoticeErrorLength)}…';
+    return sanitizeTextForDisplay(text, maxLength: _maxNoticeErrorLength);
   }
 
   bool _isRunning = false;
@@ -135,6 +134,7 @@ class HeadlessBatchController extends ChangeNotifier {
   final Map<int, int> _inFlightSaveCounts = {};
   Completer<void>? _captureWakeup;
   final Set<void Function()> _cancelWaiters = {};
+  final Set<void Function()> _staggerWaiters = {};
   final Set<Timer> _activeTimers = {};
   bool _isCleaningUp = false;
   bool get isCleaningUp => _isCleaningUp;
@@ -184,10 +184,21 @@ class HeadlessBatchController extends ChangeNotifier {
     if (wakeup != null && !wakeup.isCompleted) {
       wakeup.complete();
     }
+    for (final cancel in _staggerWaiters.toList()) {
+      cancel();
+    }
+    _staggerWaiters.clear();
     for (final cancel in _cancelWaiters.toList()) {
       cancel();
     }
     _cancelWaiters.clear();
+  }
+
+  void _wakeStaggerWaiters() {
+    for (final cancel in _staggerWaiters.toList()) {
+      cancel();
+    }
+    _staggerWaiters.clear();
   }
 
   bool requestStop({required void Function(String notice) onNotice}) {
@@ -238,11 +249,12 @@ class HeadlessBatchController extends ChangeNotifier {
         !_isRunning ||
         captureRunSeq != _runSeq ||
         captureRound == null ||
-        captureRound <= 0) {
+        captureRound <= 0 ||
+        captureRound != _round) {
       return;
     }
     _generatedCount++;
-    if (captureRound == _round && _roundActivePanes.contains(paneIndex)) {
+    if (_roundActivePanes.contains(paneIndex)) {
       _roundCapturedAnyPanes.add(paneIndex);
       if (remainingInBatch <= 0) {
         _roundCapturedPanes.add(paneIndex);
@@ -251,6 +263,9 @@ class HeadlessBatchController extends ChangeNotifier {
     final wakeup = _captureWakeup;
     if (wakeup != null && !wakeup.isCompleted) {
       wakeup.complete();
+    }
+    if (_generatedCount >= _targetCount) {
+      _wakeStaggerWaiters();
     }
     _safeNotifyListeners();
   }
@@ -276,7 +291,11 @@ class HeadlessBatchController extends ChangeNotifier {
     }
   }
 
-  Future<bool> delay(int delayMs, {required int runSeq}) {
+  Future<bool> delay(
+    int delayMs, {
+    required int runSeq,
+    bool isStaggerWait = false,
+  }) {
     if (_isDisposed || _stopRequested || runSeq != _runSeq) {
       return Future<bool>.value(false);
     }
@@ -285,6 +304,7 @@ class HeadlessBatchController extends ChangeNotifier {
     late final Timer timer;
     void cancelWaiter() {
       _cancelWaiters.remove(cancelWaiter);
+      _staggerWaiters.remove(cancelWaiter);
       _activeTimers.remove(timer);
       timer.cancel();
       if (!done.isCompleted) done.complete(false);
@@ -292,13 +312,18 @@ class HeadlessBatchController extends ChangeNotifier {
 
     timer = Timer(Duration(milliseconds: delayMs), () {
       _cancelWaiters.remove(cancelWaiter);
+      _staggerWaiters.remove(cancelWaiter);
       _activeTimers.remove(timer);
       if (!done.isCompleted) {
         done.complete(!_isDisposed && !_stopRequested && runSeq == _runSeq);
       }
     });
     _activeTimers.add(timer);
-    _cancelWaiters.add(cancelWaiter);
+    if (isStaggerWait) {
+      _staggerWaiters.add(cancelWaiter);
+    } else {
+      _cancelWaiters.add(cancelWaiter);
+    }
     return done.future;
   }
 
@@ -394,9 +419,26 @@ class HeadlessBatchController extends ChangeNotifier {
           !identical(webAdapter.controllerForPane(paneIndex), controller)) {
         return;
       }
+      // Self-install the abort registry in case the stalled broadcast call
+      // timed out before broadcast.js executed for the first time on this page.
       await controller
           .evaluateJavascript(
-            source: 'window.__aiStudioMultiAbortBroadcast?.($submitEpoch);',
+            source:
+                '(() => {'
+                'if (typeof window.__aiStudioMultiAbortBroadcast !== "function") {'
+                '  window.__aiStudioMultiAbortBroadcast = (epoch) => {'
+                '    if (typeof epoch !== "number") return;'
+                '    if (!(window.__aiStudioMultiAbortedEpochs instanceof Set)) {'
+                '      window.__aiStudioMultiAbortedEpochs = new Set();'
+                '    }'
+                '    window.__aiStudioMultiAbortedEpochs.add(epoch);'
+                '    if (typeof window.__aiStudioMultiBroadcastEpoch !== "number" || epoch > window.__aiStudioMultiBroadcastEpoch) {'
+                '      window.__aiStudioMultiBroadcastEpoch = epoch;'
+                '    }'
+                '  };'
+                '}'
+                'window.__aiStudioMultiAbortBroadcast($submitEpoch);'
+                '})();',
           )
           .timeout(_abortTimeout);
     } catch (_) {}
@@ -549,11 +591,39 @@ class HeadlessBatchController extends ChangeNotifier {
       resetSucceededPanes.map((paneIndex) async {
         final controller = webAdapter.controllerForPane(paneIndex);
         if (controller == null) return;
-        await webAdapter.installObserverOnPane(
-          paneIndex,
-          forceConfigUpdate: true,
-          resetPostSubmit: true,
+        final installFn = webAdapter.installObserverOnPaneResult;
+        final installOutcome = await _awaitCancellableWithTimeout<bool>(
+          installFn != null
+              ? installFn(
+                  paneIndex,
+                  forceConfigUpdate: true,
+                  resetPostSubmit: true,
+                )
+              : webAdapter
+                    .installObserverOnPane(
+                      paneIndex,
+                      forceConfigUpdate: true,
+                      resetPostSubmit: true,
+                    )
+                    .then((_) => true),
+          const Duration(seconds: 20),
+          runSeq: runSeq,
         );
+        final installOk =
+            installOutcome.completed && (installOutcome.value ?? false);
+        if (!installOk) {
+          if (!_isDisposed &&
+              !_stopRequested &&
+              runSeq == _runSeq &&
+              identical(webAdapter.controllerForPane(paneIndex), controller)) {
+            webAdapter.setPaneStatusMessage(
+              paneIndex,
+              '自動生成 監視スクリプト準備失敗のためスキップ',
+              notify: true,
+            );
+          }
+          return;
+        }
         if (_isDisposed ||
             _stopRequested ||
             runSeq != _runSeq ||
@@ -671,12 +741,6 @@ class HeadlessBatchController extends ChangeNotifier {
     _roundCapturedAnyPanes.clear();
     _roundActivePanes.clear();
     _inFlightSaveCounts.clear();
-    setGlobalNotice(
-      'ヘッドレス自動生成を準備しています（目標: $resolvedTarget 枚）...',
-      notify: false,
-    );
-    _safeNotifyListeners();
-
     var consecutiveNoProgressRounds = 0;
     var consecutiveRateLimitHits = 0;
     var variationOffset = 0;
@@ -685,6 +749,12 @@ class HeadlessBatchController extends ChangeNotifier {
     var preserveCustomNotice = false;
 
     try {
+      setGlobalNotice(
+        'ヘッドレス自動生成を準備しています（目標: $resolvedTarget 枚）...',
+        notify: false,
+      );
+      _safeNotifyListeners();
+
       if (pendingSettings != null) {
         try {
           await pendingSettings;
@@ -893,7 +963,11 @@ class HeadlessBatchController extends ChangeNotifier {
                 '自動生成 待機中 (${(delayMs / 1000).toStringAsFixed(1)}s)...',
                 notify: true,
               );
-              final ok = await delay(delayMs, runSeq: currentRunSeq);
+              final ok = await delay(
+                delayMs,
+                runSeq: currentRunSeq,
+                isStaggerWait: true,
+              );
               if (!ok || _generatedCount >= resolvedTarget) {
                 return;
               }
@@ -1058,9 +1132,20 @@ class HeadlessBatchController extends ChangeNotifier {
               if (parsed != null && parsed['rateLimited'] == true) {
                 roundRateLimited = true;
               }
+              final expectedRefCount = refsSnapshot.length;
+              final filesInjectedCount =
+                  (parsed?['filesInjected'] as num?)?.toInt() ?? 0;
+              final hasPartialOrUnverifiedFiles =
+                  expectedRefCount > 0 &&
+                  parsed != null &&
+                  (parsed['filesPartial'] == true ||
+                      parsed['filesUnverified'] == true ||
+                      parsed['dropDefaultPrevented'] == false ||
+                      filesInjectedCount < expectedRefCount);
               if (asyncResult?.error == null &&
                   parsed != null &&
                   parsed['error'] == null &&
+                  !hasPartialOrUnverifiedFiles &&
                   parsed['submitted'] == true) {
                 submittedPanes.add(paneIndex);
                 webAdapter.setPaneStatusMessage(
@@ -1072,7 +1157,9 @@ class HeadlessBatchController extends ChangeNotifier {
                 _roundActivePanes.remove(paneIndex);
                 webAdapter.setPaneStatusMessage(
                   paneIndex,
-                  '自動生成 未送信 (周回$roundNumber)',
+                  hasPartialOrUnverifiedFiles
+                      ? '自動生成 参照画像添付失敗 (周回$roundNumber)'
+                      : '自動生成 未送信 (周回$roundNumber)',
                   notify: true,
                 );
               }
@@ -1087,6 +1174,7 @@ class HeadlessBatchController extends ChangeNotifier {
                 );
               }
             } catch (e) {
+              triggerAbort();
               _roundActivePanes.remove(paneIndex);
               if (!_isDisposed && currentRunSeq == _runSeq) {
                 webAdapter.setPaneStatusMessage(
@@ -1258,6 +1346,7 @@ class HeadlessBatchController extends ChangeNotifier {
 
           var allPendingDone = !hasAnyInFlightSave;
           var anyDomActiveInPoll = false;
+          final panesToAutoScan = <(int paneIndex, int minIntervalMs)>[];
           anyPaneStatusChanged = false;
           for (var i = 0; i < pendingPanes.length; i++) {
             final paneIndex = pendingPanes[i];
@@ -1330,11 +1419,10 @@ class HeadlessBatchController extends ChangeNotifier {
                   !isCapturing &&
                   inFlightCount == 0 &&
                   uncapturedCount > 0) {
-                final keepGoing = await maybeTriggerAutoScan(
+                panesToAutoScan.add((
                   paneIndex,
-                  minIntervalMs: max(safePollIntervalMs, 1000),
-                );
-                if (!keepGoing) break;
+                  max(safePollIntervalMs, 1000),
+                ));
               }
               continue;
             }
@@ -1364,6 +1452,7 @@ class HeadlessBatchController extends ChangeNotifier {
               continue;
             }
 
+            failedPanes.remove(paneIndex);
             errorIdleSince.remove(paneIndex);
             errorIdleChecks.remove(paneIndex);
 
@@ -1386,16 +1475,27 @@ class HeadlessBatchController extends ChangeNotifier {
                 lastAutoScanAt[paneIndex] == null ||
                 now.difference(lastAutoScanAt[paneIndex]!).inMilliseconds >=
                     max(safePollIntervalMs, 1500)) {
-              final keepGoing = await maybeTriggerAutoScan(
+              panesToAutoScan.add((
                 paneIndex,
-                minIntervalMs: nextIdle == 1
-                    ? 0
-                    : max(safePollIntervalMs, 1500),
-              );
-              if (!keepGoing) break;
+                nextIdle == 1 ? 0 : max(safePollIntervalMs, 1500),
+              ));
             }
 
             allPendingDone = false;
+          }
+
+          if (panesToAutoScan.isNotEmpty &&
+              !_isDisposed &&
+              !_stopRequested &&
+              currentRunSeq == _runSeq) {
+            for (final entry in panesToAutoScan) {
+              if (!await maybeTriggerAutoScan(
+                entry.$1,
+                minIntervalMs: entry.$2,
+              )) {
+                break;
+              }
+            }
           }
 
           if (_isDisposed || _stopRequested || currentRunSeq != _runSeq) {

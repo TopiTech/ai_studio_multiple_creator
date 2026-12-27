@@ -8,6 +8,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
 import '../models/app_settings.dart';
+import '../models/generation_models.dart';
+import '../services/gemini_api_service.dart';
+import '../utils/text_utils.dart';
 import 'prompt_library_sheets.dart';
 import 'safe_file_image.dart';
 import 'ui_helpers.dart';
@@ -34,6 +37,53 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
   bool _isPickingImages = false;
   bool _showCompactTargets = false;
   bool _isDraggingFiles = false;
+  String? _lastVariationInput;
+  List<String> _lastVariationExpanded = const [];
+  bool _lastVariationHasSyntax = false;
+  final Map<String, int> _refCacheSalts = {};
+  final Set<String> _refSaltLoadingPaths = {};
+  final Set<String> _refSaltFailedPaths = {};
+
+  void _onControllerChangedForRefSalts() {
+    if (!mounted) return;
+    _ensureRefCacheSalts(widget.controller.referenceImages);
+  }
+
+  void _ensureRefCacheSalts(List<ReferenceImageItem> refs) {
+    final activePaths = {for (final r in refs) r.filePath};
+    _refCacheSalts.removeWhere((path, _) => !activePaths.contains(path));
+    _refSaltFailedPaths.removeWhere((path) => !activePaths.contains(path));
+    for (final r in refs) {
+      final path = r.filePath;
+      if (_refSaltLoadingPaths.contains(path) ||
+          _refCacheSalts.containsKey(path) ||
+          _refSaltFailedPaths.contains(path)) {
+        continue;
+      }
+      _refSaltLoadingPaths.add(path);
+      safeUnawaited(
+        File(path)
+            .stat()
+            .then((stat) {
+              if (!mounted) return;
+              final salt = Object.hash(
+                stat.modified.microsecondsSinceEpoch,
+                stat.size,
+              );
+              if (_refCacheSalts[path] != salt &&
+                  widget.controller.referenceImages.any(
+                    (e) => e.filePath == path,
+                  )) {
+                setState(() => _refCacheSalts[path] = salt);
+              }
+            })
+            .catchError((Object _) {
+              _refSaltFailedPaths.add(path);
+            })
+            .whenComplete(() => _refSaltLoadingPaths.remove(path)),
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -42,19 +92,28 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
       debugLabel: 'master_prompt_input',
       onKeyEvent: _handlePromptKeyEvent,
     );
+    widget.controller.addListener(_onControllerChangedForRefSalts);
+    _ensureRefCacheSalts(widget.controller.referenceImages);
   }
 
   @override
   void didUpdateWidget(covariant MasterPromptBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_onControllerChangedForRefSalts);
+      widget.controller.addListener(_onControllerChangedForRefSalts);
       _isPickingImages = false;
       _isDraggingFiles = false;
+      _refCacheSalts.clear();
+      _refSaltLoadingPaths.clear();
+      _refSaltFailedPaths.clear();
+      _ensureRefCacheSalts(widget.controller.referenceImages);
     }
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChangedForRefSalts);
     _promptFocusNode.dispose();
     super.dispose();
   }
@@ -72,6 +131,10 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
         !HardwareKeyboard.instance.isAltPressed &&
         !HardwareKeyboard.instance.isShiftPressed &&
         !HardwareKeyboard.instance.isMetaPressed) {
+      final composing = widget.promptController.value.composing;
+      if (composing.isValid && !composing.isCollapsed) {
+        return KeyEventResult.ignored;
+      }
       if (!widget.controller.isAnyBatchOrBroadcastRunning &&
           !widget.controller.hasActiveApiGeneration) {
         safeUnawaited(_pasteClipboardImages());
@@ -100,6 +163,15 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
   }
 
   Future<void> _pasteClipboardImages() async {
+    try {
+      final textData = await Clipboard.getData(Clipboard.kTextPlain);
+      if (textData?.text?.isNotEmpty == true) {
+        return;
+      }
+    } catch (_) {
+      // Proceed to image clipboard check if plain-text probing fails.
+    }
+    if (!mounted) return;
     await runGuardedUiAction(context, () async {
       await widget.controller.pasteReferenceImagesFromClipboard(
         silentOnError: false,
@@ -147,8 +219,9 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
     if (res.skippedUnsupportedCount > 0) {
       notes.add('非対応形式 ${res.skippedUnsupportedCount}件スキップ');
     }
+    const maxRefs = GeminiApiService.maxReferenceImageCount;
     if (res.skippedLimitCount > 0) {
-      notes.add('上限14枚超過 ${res.skippedLimitCount}件スキップ');
+      notes.add('上限$maxRefs枚超過 ${res.skippedLimitCount}件スキップ');
     }
     if (res.skippedDuplicateCount > 0 && res.addedCount == 0) {
       notes.add('既に登録済み');
@@ -162,7 +235,7 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
         SnackBar(
           content: Text(
             res.skippedLimitCount > 0
-                ? '参照画像は最大14枚までです（${notes.join(' / ')}）。'
+                ? '参照画像は最大$maxRefs枚までです（${notes.join(' / ')}）。'
                 : '参照画像: ${notes.join(' / ')}',
           ),
         ),
@@ -199,8 +272,9 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
       _handleAttachPaths(paths);
     } catch (e) {
       if (!mounted || !identical(widget.controller, targetController)) return;
-      ScaffoldMessenger.maybeOf(context)
-          ?.showSnackBar(SnackBar(content: Text('参照画像の選択に失敗しました: $e')));
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('参照画像の選択に失敗しました: ${sanitizeErrorForUi(e)}')),
+      );
     } finally {
       if (mounted) {
         if (identical(widget.controller, targetController)) {
@@ -303,6 +377,13 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
         }
         if (widget.controller.isAnyBatchOrBroadcastRunning ||
             widget.controller.hasActiveApiGeneration) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: Text(
+                widget.controller.lastGlobalNotice ?? '生成・一斉送信中は参照画像を追加できません。',
+              ),
+            ),
+          );
           return;
         }
         try {
@@ -313,7 +394,9 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
         } catch (e) {
           if (!mounted) return;
           ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-            SnackBar(content: Text('ドロップされた画像の追加に失敗しました: $e')),
+            SnackBar(
+              content: Text('ドロップされた画像の追加に失敗しました: ${sanitizeErrorForUi(e)}'),
+            ),
           );
         }
       },
@@ -490,6 +573,7 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
                                 image: SafeFileImage.thumbnail(
                                   File(item.filePath),
                                   cacheWidth: 160,
+                                  cacheSalt: _refCacheSalts[item.filePath],
                                 ),
                                 width: 56,
                                 height: 56,
@@ -837,14 +921,21 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
                 ValueListenableBuilder<TextEditingValue>(
                   valueListenable: widget.promptController,
                   builder: (context, value, _) {
-                    final expandedVariations = PromptVariationUtils.expand(
-                      value.text,
-                    );
-                    final hasSyntax = expandedVariations.length > 1;
+                    if (_lastVariationInput != value.text) {
+                      _lastVariationInput = value.text;
+                      _lastVariationHasSyntax =
+                          PromptVariationUtils.containsVariationSyntax(
+                            value.text,
+                          );
+                      _lastVariationExpanded = _lastVariationHasSyntax
+                          ? PromptVariationUtils.expand(value.text)
+                          : const [];
+                    }
+                    final hasSyntax = _lastVariationHasSyntax;
                     final expandedMap = hasSyntax
                         ? ctrl.previewExpandedPrompts(
                             value.text,
-                            preExpanded: expandedVariations,
+                            preExpanded: _lastVariationExpanded,
                           )
                         : const <int, String>{};
                     return Container(
@@ -893,7 +984,9 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
                               ],
                             )
                           : Text(
-                              'バリエーション展開 ON: 例「{アニメ調|写実的|油絵|水彩} の猫」と入力すると選択画面へ順番に割り当てられます',
+                              hasSyntax
+                                  ? '送信対象の画面を1つ以上選択すると展開プレビューが表示されます'
+                                  : 'バリエーション展開 ON: 例「{アニメ調|写実的|油絵|水彩} の猫」と入力すると選択画面へ順番に割り当てられます',
                               style: theme.textTheme.labelSmall?.copyWith(
                                 color: theme.colorScheme.onSecondaryContainer,
                               ),
@@ -910,8 +1003,8 @@ class _MasterPromptBarState extends State<MasterPromptBar> {
                 children: [
                   IconButton.filledTonal(
                     tooltip: ctrl.isWebViewTextMode
-                        ? '添付画像を追加（最大14枚）'
-                        : '参照画像を追加（最大14枚 / D&D・Ctrl+V可）',
+                        ? '添付画像を追加（最大${GeminiApiService.maxReferenceImageCount}枚）'
+                        : '参照画像を追加（最大${GeminiApiService.maxReferenceImageCount}枚 / D&D・Ctrl+V可）',
                     visualDensity: isCompact ? VisualDensity.compact : null,
                     constraints: isCompact
                         ? const BoxConstraints.tightFor(width: 34, height: 34)

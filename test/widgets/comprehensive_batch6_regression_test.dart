@@ -11,6 +11,7 @@ import 'package:ai_studio_multiple_creator/services/settings_service.dart';
 import 'package:ai_studio_multiple_creator/services/webview_profile_manager.dart';
 import 'package:ai_studio_multiple_creator/widgets/api_advanced_params_dialog.dart';
 import 'package:ai_studio_multiple_creator/widgets/api_cost_summary_card.dart';
+import 'package:ai_studio_multiple_creator/widgets/api_pane_grid.dart';
 import 'package:ai_studio_multiple_creator/widgets/capture_notification_overlay.dart';
 import 'package:ai_studio_multiple_creator/widgets/pane_override_dialog.dart';
 import 'package:ai_studio_multiple_creator/widgets/review_action_buttons.dart';
@@ -415,6 +416,119 @@ void main() {
           final afterCtrl = tester.widget<TextField>(modelField.first);
           expect(afterCtrl.controller?.text, ctrl2.settings.customApiModelId);
         }
+      },
+    );
+
+    testWidgets(
+      'Batch 5 regressions: formatUsdCost clamp, runGuardedUiAction hook, SafeFileImage Windows key equality, downloadEnabled, and ApiPaneGrid error gating',
+      (tester) async {
+        // SafeFileImage exposes maxEncodedBytes and handles Windows case-insensitive equality.
+        expect(SafeFileImage.maxEncodedBytes, greaterThan(0));
+        if (Platform.isWindows) {
+          expect(
+            SafeFileImage(File(r'C:\Temp\Image.PNG')),
+            SafeFileImage(File(r'c:\temp\image.png')),
+          );
+        }
+
+        // formatUsdCost clamps decimals safely without throwing RangeError.
+        expect(formatUsdCost(1.23456, minDecimals: 99), startsWith(r'$1.23456'));
+        expect(formatUsdCost(1.23, minDecimals: -5), r'$1.23');
+
+        // runGuardedUiAction invokes custom showSnackBar and hides FileSystemException OS path.
+        String? capturedMsg;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () {
+                  runGuardedUiAction(
+                    context,
+                    () async => throw const FileSystemException(
+                      'denied',
+                      r'C:\Users\bob\private.png',
+                    ),
+                    errorPrefix: '失敗',
+                    showSnackBar: (msg) => capturedMsg = msg,
+                  );
+                },
+                child: const Text('Run'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Run'));
+        await tester.pump();
+        expect(capturedMsg, isNotNull);
+        expect(capturedMsg, isNot(contains('bob')));
+
+        // ReviewActionButtons disables download when downloadEnabled is false.
+        var downloaded = false;
+        final dummyRec = GeneratedImageRecord(
+          id: 'r1',
+          sessionId: 's1',
+          paneIndex: 0,
+          filePath: 'missing.png',
+          mimeType: 'image/png',
+          status: ReviewStatus.unreviewed,
+          isFavorite: false,
+          note: 'memo',
+          sourceMode: WorkspaceMode.api,
+          modelId: AppSettings.defaultApiModelId,
+          createdAt: DateTime.fromMillisecondsSinceEpoch(1000),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ReviewActionButtons(
+                record: dummyRec,
+                compact: true,
+                onTogglePicked: () {},
+                onToggleRejected: () {},
+                onToggleFavorite: () {},
+                onDownload: () => downloaded = true,
+                downloadEnabled: false,
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byTooltip('画像の操作（メモあり）'));
+        await tester.pumpAndSettle();
+        final downloadItem = tester.widget<PopupMenuItem<String>>(
+          find.widgetWithText(PopupMenuItem<String>, '画像をダウンロード'),
+        );
+        expect(downloadItem.enabled, isFalse);
+        expect(downloaded, isFalse);
+
+        // ApiPaneGrid hides review/download buttons when state.apiError != null.
+        final env = await setupController(tester);
+        env.ctrl.webView.updatePaneState(
+          0,
+          (s) => s.copyWith(
+            latestRecord: dummyRec,
+            apiError: 'generation failed',
+          ),
+        );
+        final promptCtrl = TextEditingController();
+        addTearDown(promptCtrl.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 900,
+                height: 600,
+                child: ApiPaneGrid(
+                  controller: env.ctrl,
+                  promptController: promptCtrl,
+                  onInspectSession: (_) {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(ReviewActionButtons), findsNothing);
+        expect(find.text('generation failed'), findsOneWidget);
       },
     );
   });

@@ -20,13 +20,24 @@ function aiStudioInstallImageObserver(config) {
     delete safeConfig.captureNonce;
   }
   window.__aiStudioMultiConfig = safeConfig;
+  __aiStudioEnsureAbortRegistry();
   let closureCaptureNonce = incomingNonce;
   if (typeof window.__aiStudioMultiCaptureNonceSetter !== 'function') {
-    window.__aiStudioMultiCaptureNonceSetter = (nextNonce) => {
+    const setter = (nextNonce) => {
       if (typeof nextNonce === 'string' && nextNonce.length > 0) {
         closureCaptureNonce = nextNonce;
       }
     };
+    try {
+      Object.defineProperty(window, '__aiStudioMultiCaptureNonceSetter', {
+        value: setter,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    } catch (_) {
+      window.__aiStudioMultiCaptureNonceSetter = setter;
+    }
   }
   // Bind nonce reader strictly inside this closure when first installed.
   const getCaptureNonce = () => closureCaptureNonce;
@@ -35,6 +46,21 @@ function aiStudioInstallImageObserver(config) {
     if (!config || !config.autoCaptureEnabled) {
       window.__aiStudioMultiStopObserver();
       return 'installed';
+    }
+    if (config.resetPostSubmit === true) {
+      if (typeof window.__aiStudioMultiClearPendingLoads === 'function') {
+        window.__aiStudioMultiClearPendingLoads();
+      }
+      if (window.__aiStudioMultiDebounceTimer) {
+        clearTimeout(window.__aiStudioMultiDebounceTimer);
+        window.__aiStudioMultiDebounceTimer = null;
+      }
+      window.__aiStudioMultiDebounceFirstAt = null;
+      window.__aiStudioMultiDebouncePending = false;
+      if (window.__aiStudioMultiRetryTimer) {
+        clearTimeout(window.__aiStudioMultiRetryTimer);
+        window.__aiStudioMultiRetryTimer = null;
+      }
     }
     if (window.__aiStudioMultiObserverInstalled || !document.body) {
       return 'installed';
@@ -178,9 +204,10 @@ function aiStudioInstallImageObserver(config) {
     }
   }
 
-  function retryKeyForImage(img) {
-    if (!img || !img.src) return null;
-    return __aiStudioImageSrcKey(img);
+  function retryKeyForImageOrKey(imgOrKey) {
+    if (typeof imgOrKey === 'string') return imgOrKey || null;
+    if (!imgOrKey || !imgOrKey.src) return null;
+    return __aiStudioImageSrcKey(imgOrKey);
   }
 
   function trimRetryCountsIfNeeded() {
@@ -193,15 +220,15 @@ function aiStudioInstallImageObserver(config) {
     }
   }
 
-  function isRetryExhausted(img) {
-    const key = retryKeyForImage(img);
+  function isRetryExhausted(imgOrKey) {
+    const key = retryKeyForImageOrKey(imgOrKey);
     const map = window.__aiStudioMultiRetryCounts;
     if (!key || !(map instanceof Map)) return false;
     return (map.get(key) || 0) >= MAX_AUTO_RETRIES;
   }
 
-  function recordAutoRetry(img) {
-    const key = retryKeyForImage(img);
+  function recordAutoRetry(imgOrKey) {
+    const key = retryKeyForImageOrKey(imgOrKey);
     if (!key) return false;
     if (!(window.__aiStudioMultiRetryCounts instanceof Map)) {
       window.__aiStudioMultiRetryCounts = new Map();
@@ -212,8 +239,8 @@ function aiStudioInstallImageObserver(config) {
     return next < MAX_AUTO_RETRIES;
   }
 
-  function markAutoRetryExhausted(img) {
-    const key = retryKeyForImage(img);
+  function markAutoRetryExhausted(imgOrKey) {
+    const key = retryKeyForImageOrKey(imgOrKey);
     if (!key) return;
     if (!(window.__aiStudioMultiRetryCounts instanceof Map)) {
       window.__aiStudioMultiRetryCounts = new Map();
@@ -222,8 +249,8 @@ function aiStudioInstallImageObserver(config) {
     trimRetryCountsIfNeeded();
   }
 
-  function clearAutoRetry(img) {
-    const key = retryKeyForImage(img);
+  function clearAutoRetry(imgOrKey) {
+    const key = retryKeyForImageOrKey(imgOrKey);
     const map = window.__aiStudioMultiRetryCounts;
     if (!key || !(map instanceof Map)) return;
     map.delete(key);
@@ -244,7 +271,17 @@ function aiStudioInstallImageObserver(config) {
 
   function isAllowedFetchUrl(src) {
     if (!src) return false;
-    if (src.startsWith('blob:') || src.startsWith('data:')) return true;
+    if (src.startsWith('data:')) {
+      return src.toLowerCase().startsWith('data:image/');
+    }
+    if (src.startsWith('blob:')) {
+      try {
+        const inner = new URL(src.slice(5));
+        return inner.origin === window.location.origin;
+      } catch (_) {
+        return false;
+      }
+    }
     try {
       const parsed = new URL(src, window.location.href);
       if (parsed.protocol === 'https:') return true;
@@ -386,6 +423,8 @@ function aiStudioInstallImageObserver(config) {
         return { ok: false, permanent: false, reason: 'loading' };
       }
     }
+    const expectedSrc = img.src;
+    const expectedSrcKey = __aiStudioImageSrcKey(img);
     const effectiveMinDim = Math.max(1, Number(minDim) || 0);
     const w = img.naturalWidth || 0;
     const h = img.naturalHeight || 0;
@@ -393,22 +432,24 @@ function aiStudioInstallImageObserver(config) {
       return { ok: false, permanent: true, reason: 'too_small' };
     }
 
-    if (isSvgSource(img.src)) {
+    if (isSvgSource(expectedSrc)) {
       return { ok: false, permanent: true, reason: 'svg_rejected' };
     }
-    if (!isAllowedFetchUrl(img.src)) {
+    if (!isAllowedFetchUrl(expectedSrc)) {
       return { ok: false, permanent: true, reason: 'disallowed_scheme' };
     }
 
-    if (img.src.startsWith('data:image/')) {
-      const idx = img.src.indexOf(',');
+    if (expectedSrc.startsWith('data:image/')) {
+      const idx = expectedSrc.indexOf(',');
       if (idx === -1) return { ok: false, permanent: true, reason: 'invalid_data_url' };
-      const header = img.src.substring(0, idx);
+      const header = expectedSrc.substring(0, idx);
       const headerLower = header.toLowerCase();
       if (!headerLower.includes(';base64') || headerLower.includes('svg')) {
         return { ok: false, permanent: true, reason: 'invalid_data_url' };
       }
-      const b64 = img.src.substring(idx + 1);
+      let b64 = expectedSrc.substring(idx + 1);
+      const hashIdx = b64.indexOf('#');
+      if (hashIdx !== -1) b64 = b64.substring(0, hashIdx);
       if (!b64 || b64.length > MAX_IMAGE_BASE64_LENGTH) {
         return { ok: false, permanent: true, reason: 'size_limit' };
       }
@@ -418,15 +459,16 @@ function aiStudioInstallImageObserver(config) {
         base64: b64,
         mimeType: mimeMatch ? mimeMatch[1] : 'image/png',
         width: w,
-        height: h
+        height: h,
+        srcKey: expectedSrcKey
       };
     }
 
     let fetchAbortTimer = null;
     try {
-      const fetchOpts = img.src.startsWith('blob:')
+      const fetchOpts = expectedSrc.startsWith('blob:')
         ? {}
-        : shouldIncludeCredentials(img.src)
+        : shouldIncludeCredentials(expectedSrc)
         ? { credentials: 'include' }
         : { credentials: 'omit' };
       if (typeof AbortController !== 'undefined') {
@@ -436,7 +478,7 @@ function aiStudioInstallImageObserver(config) {
           try { abortCtrl.abort(); } catch (_) {}
         }, 15000);
       }
-      const resp = await fetch(img.src, fetchOpts);
+      const resp = await fetch(expectedSrc, fetchOpts);
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const headerContentType = resp.headers && typeof resp.headers.get === 'function'
         ? (resp.headers.get('content-type') || '').trim().toLowerCase()
@@ -525,14 +567,19 @@ function aiStudioInstallImageObserver(config) {
         base64: b64,
         mimeType: resolvedMime,
         width: w,
-        height: h
+        height: h,
+        srcKey: expectedSrcKey
       };
     } catch (fetchErr) {
       if (fetchErr && fetchErr.name === 'AbortError') {
         return { ok: false, permanent: false, reason: 'timeout' };
       }
-      if (isSvgSource(img.src)) {
-        return { ok: false, permanent: true, reason: 'svg_rejected' };
+      if (isSvgSource(expectedSrc) || img.src !== expectedSrc) {
+        return {
+          ok: false,
+          permanent: isSvgSource(expectedSrc),
+          reason: img.src !== expectedSrc ? 'src_changed' : 'svg_rejected'
+        };
       }
       if (w <= 0 || h <= 0 || w > MAX_CANVAS_EDGE || h > MAX_CANVAS_EDGE || (w * h) > MAX_CANVAS_PIXELS) {
         return { ok: false, permanent: true, reason: 'canvas_budget_exceeded' };
@@ -545,6 +592,9 @@ function aiStudioInstallImageObserver(config) {
         if (!ctx) return { ok: false, permanent: false, reason: 'canvas_unavailable' };
         ctx.drawImage(img, 0, 0);
         const dataUrl = canvas.toDataURL('image/png');
+        if (img.src !== expectedSrc) {
+          return { ok: false, permanent: false, reason: 'src_changed' };
+        }
         const idx = dataUrl.indexOf(',');
         if (idx === -1) return { ok: false, permanent: true, reason: 'invalid_data_url' };
         const b64 = dataUrl.substring(idx + 1);
@@ -556,7 +606,8 @@ function aiStudioInstallImageObserver(config) {
           base64: b64,
           mimeType: 'image/png',
           width: w,
-          height: h
+          height: h,
+          srcKey: expectedSrcKey
         };
       } catch (canvasErr) {
         const permanent = Boolean(canvasErr && canvasErr.name === 'SecurityError');
@@ -603,12 +654,7 @@ function aiStudioInstallImageObserver(config) {
       const runButtons = document.querySelectorAll('ms-run-button button, run-button button');
       for (const btn of runButtons) {
         if (!isVisible(btn)) continue;
-        const aria = btn.getAttribute('aria-label') || '';
-        const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (__aiStudioMatchesStopText(aria)) {
-          return true;
-        }
-        if (txt === 'stop' || txt === 'cancel' || txt === '停止' || txt === 'キャンセル' || txt === 'stop_circle') {
+        if (__aiStudioIsStopButtonText(btn)) {
           return true;
         }
       }
@@ -797,7 +843,10 @@ function aiStudioInstallImageObserver(config) {
     try {
       for (let i = 0; i < candidates.length; i++) {
         const img = candidates[i];
+        const expectedSrc = img.src;
         const srcKey = __aiStudioImageSrcKey(img);
+        const snapW = img.naturalWidth || 0;
+        const snapH = img.naturalHeight || 0;
         if (window.__aiStudioMultiInFlight.has(srcKey)) continue;
         window.__aiStudioMultiInFlight.add(srcKey);
         trackedInFlight.add(srcKey);
@@ -805,29 +854,36 @@ function aiStudioInstallImageObserver(config) {
         if (!data || data.ok !== true) {
           if (sourceLabel === 'auto') {
             if (data && data.permanent === true) {
-              markAutoRetryExhausted(img);
+              markAutoRetryExhausted(srcKey);
+            } else if (data && data.reason === 'src_changed') {
+              retryNeeded = true;
             } else if (!img.complete) {
-              if (recordAutoRetry(img)) {
+              if (recordAutoRetry(srcKey)) {
                 retryNeeded = true;
               }
-            } else if ((img.naturalWidth || 0) >= effectiveMinDim &&
-                (img.naturalHeight || 0) >= effectiveMinDim) {
-              if (recordAutoRetry(img)) {
+            } else if (snapW >= effectiveMinDim && snapH >= effectiveMinDim) {
+              if (recordAutoRetry(srcKey)) {
                 retryNeeded = true;
               }
             } else {
-              markAutoRetryExhausted(img);
+              markAutoRetryExhausted(srcKey);
             }
           }
           continue;
         }
-        const liveSrcKey = __aiStudioImageSrcKey(img);
-        const finalKey = liveSrcKey + '|' + data.width + 'x' + data.height;
+        // If Angular reused this <img> element and swapped src mid-extraction,
+        // avoid attributing the old image's bytes to the new srcKey.
+        const itemSrcKey = data.srcKey || srcKey;
+        if (img.src !== expectedSrc) {
+          retryNeeded = true;
+          continue;
+        }
+        const finalKey = itemSrcKey + '|' + data.width + 'x' + data.height;
         if (window.__aiStudioMultiCaptured.has(finalKey) || seenFinalKeys.has(finalKey)) {
           continue;
         }
         seenFinalKeys.add(finalKey);
-        readyItems.push({ img, finalKey, data });
+        readyItems.push({ srcKey: itemSrcKey, finalKey, data });
       }
       for (let j = 0; j < readyItems.length; j++) {
         const item = readyItems[j];
@@ -867,7 +923,7 @@ function aiStudioInstallImageObserver(config) {
             const res = await window.flutter_inappwebview.callHandler('onImageCaptured', payload);
             item.data.base64 = null;
             if (res && res.ok === true) {
-              clearAutoRetry(item.img);
+              clearAutoRetry(item.srcKey);
               rememberCapturedKey(item.finalKey);
               if (sourceLabel === 'auto') {
                 window.__aiStudioMultiCapturedSinceSubmit =
@@ -876,20 +932,20 @@ function aiStudioInstallImageObserver(config) {
               sent++;
             } else if (sourceLabel === 'auto') {
               if (res && res.ok === false && res.permanent === true) {
-                markAutoRetryExhausted(item.img);
-              } else if (recordAutoRetry(item.img)) {
+                markAutoRetryExhausted(item.srcKey);
+              } else if (recordAutoRetry(item.srcKey)) {
                 retryNeeded = true;
               }
             }
           } catch (_) {
             item.data.base64 = null;
-            if (sourceLabel === 'auto' && recordAutoRetry(item.img)) {
+            if (sourceLabel === 'auto' && recordAutoRetry(item.srcKey)) {
               retryNeeded = true;
             }
           }
         } else {
           item.data.base64 = null;
-          if (sourceLabel === 'auto' && recordAutoRetry(item.img)) {
+          if (sourceLabel === 'auto' && recordAutoRetry(item.srcKey)) {
             retryNeeded = true;
           }
         }
@@ -1083,6 +1139,8 @@ function aiStudioInstallImageObserver(config) {
   if (!window.__aiStudioMultiObserverInstalled && document.body) {
     window.__aiStudioMultiObserverInstalled = true;
     const isImageRelevantMutation = (mutations) => {
+      const checkedAdded = new Set();
+      const checkedRemoved = new Set();
       for (const m of mutations) {
         if (m.type === 'attributes') {
           if (m.target && m.target.tagName === 'IMG') return true;
@@ -1090,10 +1148,14 @@ function aiStudioInstallImageObserver(config) {
         }
         if (m.addedNodes && m.addedNodes.length > 0) {
           for (const node of m.addedNodes) {
-            if (!node || node.nodeType !== 1) continue;
+            if (!node || node.nodeType !== 1 || checkedAdded.has(node)) continue;
+            checkedAdded.add(node);
             const tag = node.tagName;
             if (tag === 'IMG' || tag === 'MS-IMAGE-CHUNK' || tag === 'MS-CHAT-TURN') {
               return true;
+            }
+            if (tag === 'SPAN' || tag === 'P' || tag === 'B' || tag === 'I' || tag === 'EM' || tag === 'STRONG' || tag === 'CODE') {
+              if (node.childElementCount === 0) continue;
             }
             if (node.querySelector && node.querySelector('img')) {
               return true;
@@ -1103,9 +1165,13 @@ function aiStudioInstallImageObserver(config) {
         // 生成終了 (Stop ボタンの消滅) も検知して最終画像の回収を取りこぼさない
         if (m.removedNodes && m.removedNodes.length > 0) {
           for (const node of m.removedNodes) {
-            if (!node || node.nodeType !== 1) continue;
+            if (!node || node.nodeType !== 1 || checkedRemoved.has(node)) continue;
+            checkedRemoved.add(node);
             const tag = node.tagName;
             if (tag === 'MS-STOP-BUTTON' || tag === 'MS-IMAGE-CHUNK') return true;
+            if (tag === 'SPAN' || tag === 'P' || tag === 'B' || tag === 'I' || tag === 'EM' || tag === 'STRONG' || tag === 'CODE') {
+              if (node.childElementCount === 0) continue;
+            }
             if (__aiStudioNodeContainsStopButton(node)) {
               return true;
             }

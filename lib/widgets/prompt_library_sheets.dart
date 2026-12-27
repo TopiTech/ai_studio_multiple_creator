@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
+import '../utils/text_utils.dart';
 import 'ui_helpers.dart';
 
 void _applyPromptText(
@@ -111,7 +112,7 @@ class _SaveTemplateDialogState extends State<_SaveTemplateDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _errorText = '保存に失敗しました: $e';
+        _errorText = '保存に失敗しました: ${sanitizeErrorForUi(e)}';
       });
     }
   }
@@ -130,6 +131,7 @@ class _SaveTemplateDialogState extends State<_SaveTemplateDialog> {
                 key: const ValueKey('template_title_field'),
                 controller: _titleCtrl,
                 enabled: !_saving,
+                maxLength: 100,
                 decoration: const InputDecoration(
                   labelText: 'タイトル',
                   hintText: '例: 商品スタジオ撮影',
@@ -141,6 +143,7 @@ class _SaveTemplateDialogState extends State<_SaveTemplateDialog> {
                 key: const ValueKey('template_category_field'),
                 controller: _categoryCtrl,
                 enabled: !_saving,
+                maxLength: 60,
                 decoration: const InputDecoration(
                   labelText: 'カテゴリ / タグ（任意）',
                   hintText: '例: 人物, 背景, 広告',
@@ -152,6 +155,7 @@ class _SaveTemplateDialogState extends State<_SaveTemplateDialog> {
                 key: const ValueKey('template_content_field'),
                 controller: _contentCtrl,
                 enabled: !_saving,
+                maxLength: 10000,
                 maxLines: 5,
                 minLines: 2,
                 decoration: const InputDecoration(
@@ -195,7 +199,6 @@ Future<void> showPromptTemplatesModal(
   required WorkspaceController controller,
   required TextEditingController promptController,
 }) async {
-  safeUnawaited(controller.refreshPromptLibrary());
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -228,6 +231,47 @@ class _PromptTemplatesSheetState extends State<_PromptTemplatesSheet> {
   final Set<String> _pendingDeleteIds = <String>{};
   String _selectedCategory = '';
   String _searchQuery = '';
+  bool _isClosing = false;
+  bool _isConfirmingDelete = false;
+  bool _isRefreshing = false;
+  String? _refreshError;
+  String? _feedbackError;
+
+  @override
+  void initState() {
+    super.initState();
+    safeUnawaited(_refreshLibrary());
+  }
+
+  Future<void> _refreshLibrary() async {
+    if (_isRefreshing) return;
+    setState(() {
+      _isRefreshing = true;
+      _refreshError = null;
+    });
+    try {
+      await widget.controller.refreshPromptLibrary();
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _refreshError = 'テンプレートの読み込みに失敗しました: ${sanitizeErrorForUi(e)}',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshing = false);
+      }
+    }
+  }
+
+  void _applyAndClose(String content, {required bool append}) {
+    if (_isClosing) return;
+    final route = ModalRoute.of(widget.sheetContext);
+    if (route != null && !route.isCurrent) return;
+    _isClosing = true;
+    _applyPromptText(widget.promptController, content, append: append);
+    Navigator.of(widget.sheetContext).pop();
+  }
 
   @override
   void dispose() {
@@ -235,14 +279,45 @@ class _PromptTemplatesSheetState extends State<_PromptTemplatesSheet> {
     super.dispose();
   }
 
-  Future<void> _deleteTemplate(String id) async {
-    if (_pendingDeleteIds.contains(id)) return;
-    setState(() => _pendingDeleteIds.add(id));
+  Future<void> _deleteTemplate(PromptTemplate item) async {
+    final id = item.id;
+    if (_isConfirmingDelete || _pendingDeleteIds.contains(id)) return;
+    _isConfirmingDelete = true;
+    final bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('テンプレートを削除'),
+          content: Text('「${item.title}」を削除しますか？'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('削除'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _isConfirmingDelete = false;
+    }
+    if (confirmed != true || !mounted || _pendingDeleteIds.contains(id)) return;
+    setState(() {
+      _pendingDeleteIds.add(id);
+      _feedbackError = null;
+    });
     try {
       await runGuardedUiAction(
         context,
         () => widget.controller.deletePromptTemplate(id),
         errorPrefix: 'テンプレートの削除に失敗しました',
+        showSnackBar: (msg) {
+          if (mounted) setState(() => _feedbackError = msg);
+        },
       );
       if (mounted && _selectedCategory.isNotEmpty) {
         final stillExists = widget.controller.promptTemplates.any(
@@ -307,247 +382,288 @@ class _PromptTemplatesSheetState extends State<_PromptTemplatesSheet> {
               constraints: BoxConstraints(maxHeight: maxHeight),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'プロンプトテンプレート',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonalIcon(
-                          onPressed: () => safeUnawaited(
-                            showPromptSaveTemplateDialog(
-                              context,
-                              controller: controller,
-                              initialContent: promptController.text,
-                            ),
-                          ),
-                          icon: const Icon(Icons.add, size: 16),
-                          label: const Text('現在の入力を保存'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _searchCtrl,
-                      decoration: InputDecoration(
-                        prefixIcon: const Icon(Icons.search, size: 18),
-                        suffixIcon: _searchQuery.isEmpty
-                            ? null
-                            : IconButton(
-                                tooltip: '検索をクリア',
-                                icon: const Icon(Icons.close, size: 18),
-                                onPressed: () {
-                                  _searchCtrl.clear();
-                                  setState(() => _searchQuery = '');
-                                },
-                              ),
-                        hintText: 'タイトル・本文・カテゴリを検索',
-                        isDense: true,
-                        border: const OutlineInputBorder(),
-                      ),
-                      onChanged: (v) => setState(() => _searchQuery = v),
-                    ),
-                    if (categories.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: ChoiceChip(
-                                label: const Text('すべて'),
-                                selected: effectiveCategory.isEmpty,
-                                onSelected: (_) =>
-                                    setState(() => _selectedCategory = ''),
-                              ),
-                            ),
-                            for (final category in categories)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 6),
-                                child: ChoiceChip(
-                                  label: Text(category),
-                                  selected: effectiveCategory == category,
-                                  onSelected: (_) => setState(
-                                    () => _selectedCategory = category,
+                child: CustomScrollView(
+                  shrinkWrap: true,
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'プロンプトテンプレート',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
                               ),
+                              const SizedBox(width: 8),
+                              FilledButton.tonalIcon(
+                                onPressed: () => safeUnawaited(
+                                  showPromptSaveTemplateDialog(
+                                    context,
+                                    controller: controller,
+                                    initialContent: promptController.text,
+                                  ),
+                                ),
+                                icon: const Icon(Icons.add, size: 16),
+                                label: const Text('現在の入力を保存'),
+                              ),
+                            ],
+                          ),
+                          if (_refreshError != null || _feedbackError != null) ...[
+                            const SizedBox(height: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.errorContainer,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.error_outline,
+                                    size: 16,
+                                    color: theme.colorScheme.onErrorContainer,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      _feedbackError ?? _refreshError!,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: theme.colorScheme.onErrorContainer,
+                                      ),
+                                    ),
+                                  ),
+                                  if (_refreshError != null)
+                                    TextButton(
+                                      onPressed: _isRefreshing
+                                          ? null
+                                          : _refreshLibrary,
+                                      child: const Text('再試行'),
+                                    ),
+                                ],
+                              ),
+                            ),
                           ],
-                        ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _searchCtrl,
+                            decoration: InputDecoration(
+                              prefixIcon: const Icon(Icons.search, size: 18),
+                              suffixIcon: _searchQuery.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: '検索をクリア',
+                                      icon: const Icon(Icons.close, size: 18),
+                                      onPressed: () {
+                                        _searchCtrl.clear();
+                                        setState(() => _searchQuery = '');
+                                      },
+                                    ),
+                              hintText: 'タイトル・本文・カテゴリを検索',
+                              isDense: true,
+                              border: const OutlineInputBorder(),
+                            ),
+                            onChanged: (v) => setState(() => _searchQuery = v),
+                          ),
+                          if (categories.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: ChoiceChip(
+                                      label: const Text('すべて'),
+                                      selected: effectiveCategory.isEmpty,
+                                      onSelected: (_) => setState(
+                                        () => _selectedCategory = '',
+                                      ),
+                                    ),
+                                  ),
+                                  for (final category in categories)
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 6),
+                                      child: ChoiceChip(
+                                        label: ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            maxWidth: 160,
+                                          ),
+                                          child: Text(
+                                            category,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        selected: effectiveCategory == category,
+                                        onSelected: (_) => setState(
+                                          () => _selectedCategory = category,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                        ],
                       ),
-                    ],
-                    const SizedBox(height: 8),
+                    ),
                     if (filtered.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 28),
-                        child: Center(
-                          child: Text(
-                            templates.isEmpty
-                                ? '保存済みのテンプレートはありません。\n右上の「現在の入力を保存」から登録できます。'
-                                : '条件に一致するテンプレートがありません。',
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 28),
+                          child: Center(
+                            child: Text(
+                              templates.isEmpty
+                                  ? '保存済みのテンプレートはありません。\n右上の「現在の入力を保存」から登録できます。'
+                                  : '条件に一致するテンプレートがありません。',
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
                             ),
                           ),
                         ),
                       )
                     else
-                      Flexible(
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: filtered.length,
-                          separatorBuilder: (_, _) => const Divider(height: 1),
-                          itemBuilder: (context, index) {
-                            final item = filtered[index];
-                            final isDeleting =
-                                _pendingDeleteIds.contains(item.id);
-                            return ListTile(
-                              contentPadding: const EdgeInsets.symmetric(
-                                vertical: 4,
-                              ),
-                              title: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      item.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
+                      SliverList.separated(
+                        itemCount: filtered.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (context, index) {
+                          final item = filtered[index];
+                          final isDeleting = _pendingDeleteIds.contains(
+                            item.id,
+                          );
+                          return ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 4,
+                            ),
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    item.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                if (item.category.trim().isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 140,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: theme
+                                            .colorScheme
+                                            .secondaryContainer,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        item.category,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.labelSmall
+                                            ?.copyWith(
+                                              color: theme
+                                                  .colorScheme
+                                                  .onSecondaryContainer,
+                                            ),
                                       ),
                                     ),
                                   ),
-                                  if (item.category.trim().isNotEmpty) ...[
-                                    const SizedBox(width: 6),
-                                    ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                        maxWidth: 140,
+                                ],
+                              ],
+                            ),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const SizedBox(height: 2),
+                                Text(
+                                  item.content,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  children: [
+                                    FilledButton.tonal(
+                                      onPressed: () => _applyAndClose(
+                                        item.content,
+                                        append: false,
                                       ),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: theme
-                                              .colorScheme
-                                              .secondaryContainer,
-                                          borderRadius: BorderRadius.circular(
-                                            6,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          item.category,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: theme.textTheme.labelSmall
-                                              ?.copyWith(
-                                                color: theme
-                                                    .colorScheme
-                                                    .onSecondaryContainer,
+                                      style: FilledButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: const Text('置換'),
+                                    ),
+                                    OutlinedButton(
+                                      onPressed: () => _applyAndClose(
+                                        item.content,
+                                        append: true,
+                                      ),
+                                      style: OutlinedButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: const Text('追記'),
+                                    ),
+                                    IconButton(
+                                      tooltip: '編集',
+                                      iconSize: 18,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: isDeleting
+                                          ? null
+                                          : () => safeUnawaited(
+                                              showPromptSaveTemplateDialog(
+                                                context,
+                                                controller: controller,
+                                                existing: item,
                                               ),
-                                        ),
-                                      ),
+                                            ),
+                                      icon: const Icon(Icons.edit_outlined),
+                                    ),
+                                    IconButton(
+                                      tooltip: '削除',
+                                      iconSize: 18,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: isDeleting
+                                          ? null
+                                          : () => safeUnawaited(
+                                              _deleteTemplate(item),
+                                            ),
+                                      icon: const Icon(Icons.delete_outline),
                                     ),
                                   ],
-                                ],
-                              ),
-                              subtitle: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    item.content,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Wrap(
-                                    spacing: 6,
-                                    runSpacing: 4,
-                                    children: [
-                                      FilledButton.tonal(
-                                        onPressed: () {
-                                          _applyPromptText(
-                                            promptController,
-                                            item.content,
-                                            append: false,
-                                          );
-                                          Navigator.of(
-                                            widget.sheetContext,
-                                          ).pop();
-                                        },
-                                        style: FilledButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          tapTargetSize:
-                                              MaterialTapTargetSize.shrinkWrap,
-                                        ),
-                                        child: const Text('置換'),
-                                      ),
-                                      OutlinedButton(
-                                        onPressed: () {
-                                          _applyPromptText(
-                                            promptController,
-                                            item.content,
-                                            append: true,
-                                          );
-                                          Navigator.of(
-                                            widget.sheetContext,
-                                          ).pop();
-                                        },
-                                        style: OutlinedButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          tapTargetSize:
-                                              MaterialTapTargetSize.shrinkWrap,
-                                        ),
-                                        child: const Text('追記'),
-                                      ),
-                                      IconButton(
-                                        tooltip: '編集',
-                                        iconSize: 18,
-                                        visualDensity: VisualDensity.compact,
-                                        onPressed: isDeleting
-                                            ? null
-                                            : () => safeUnawaited(
-                                                showPromptSaveTemplateDialog(
-                                                  context,
-                                                  controller: controller,
-                                                  existing: item,
-                                                ),
-                                              ),
-                                        icon: const Icon(Icons.edit_outlined),
-                                      ),
-                                      IconButton(
-                                        tooltip: '削除',
-                                        iconSize: 18,
-                                        visualDensity: VisualDensity.compact,
-                                        onPressed: isDeleting
-                                            ? null
-                                            : () => safeUnawaited(
-                                                _deleteTemplate(item.id),
-                                              ),
-                                        icon: const Icon(Icons.delete_outline),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
                       ),
                   ],
                 ),
@@ -565,7 +681,6 @@ Future<void> showPromptHistoryModal(
   required WorkspaceController controller,
   required TextEditingController promptController,
 }) async {
-  safeUnawaited(controller.refreshPromptLibrary());
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -598,6 +713,46 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
   final Set<String> _pendingDeleteIds = <String>{};
   bool _isConfirmingClear = false;
   bool _isClearingHistory = false;
+  bool _isClosing = false;
+  bool _isRefreshing = false;
+  String? _refreshError;
+  String? _feedbackError;
+
+  @override
+  void initState() {
+    super.initState();
+    safeUnawaited(_refreshHistory());
+  }
+
+  Future<void> _refreshHistory() async {
+    if (_isRefreshing) return;
+    setState(() {
+      _isRefreshing = true;
+      _refreshError = null;
+    });
+    try {
+      await widget.controller.refreshPromptLibrary();
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _refreshError = '履歴の読み込みに失敗しました: ${sanitizeErrorForUi(e)}',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshing = false);
+      }
+    }
+  }
+
+  void _applyAndClose(String prompt, {required bool append}) {
+    if (_isClosing) return;
+    final route = ModalRoute.of(widget.sheetContext);
+    if (route != null && !route.isCurrent) return;
+    _isClosing = true;
+    _applyPromptText(widget.promptController, prompt, append: append);
+    Navigator.of(widget.sheetContext).pop();
+  }
 
   Future<void> _confirmClearHistory() async {
     if (_isConfirmingClear || _isClearingHistory) return;
@@ -627,12 +782,18 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
       _isConfirmingClear = false;
     }
     if (confirmed != true || !mounted || _isClearingHistory) return;
-    setState(() => _isClearingHistory = true);
+    setState(() {
+      _isClearingHistory = true;
+      _feedbackError = null;
+    });
     try {
       await runGuardedUiAction(
         context,
         widget.controller.clearPromptHistory,
         errorPrefix: '履歴の削除に失敗しました',
+        showSnackBar: (msg) {
+          if (mounted) setState(() => _feedbackError = msg);
+        },
       );
     } finally {
       if (mounted) {
@@ -645,12 +806,18 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
 
   Future<void> _deleteEntry(String id) async {
     if (_isClearingHistory || _pendingDeleteIds.contains(id)) return;
-    setState(() => _pendingDeleteIds.add(id));
+    setState(() {
+      _pendingDeleteIds.add(id);
+      _feedbackError = null;
+    });
     try {
       await runGuardedUiAction(
         context,
         () => widget.controller.deletePromptHistoryEntry(id),
         errorPrefix: '履歴の削除に失敗しました',
+        showSnackBar: (msg) {
+          if (mounted) setState(() => _feedbackError = msg);
+        },
       );
     } finally {
       if (mounted) {
@@ -664,7 +831,6 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final promptController = widget.promptController;
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final mediaHeight = MediaQuery.sizeOf(context).height;
     final availableHeight = math.max(0.0, mediaHeight - viewInsets.bottom);
@@ -682,125 +848,163 @@ class _PromptHistorySheetState extends State<_PromptHistorySheet> {
               constraints: BoxConstraints(maxHeight: maxHeight),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          '送信履歴',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
+                child: CustomScrollView(
+                  shrinkWrap: true,
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                '送信履歴',
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const Spacer(),
+                              if (entries.isNotEmpty)
+                                TextButton.icon(
+                                  onPressed: _isClearingHistory
+                                      ? null
+                                      : () => safeUnawaited(
+                                          _confirmClearHistory(),
+                                        ),
+                                  icon: const Icon(
+                                    Icons.delete_sweep,
+                                    size: 16,
+                                  ),
+                                  label: const Text('全削除'),
+                                ),
+                            ],
                           ),
-                        ),
-                        const Spacer(),
-                        if (entries.isNotEmpty)
-                          TextButton.icon(
-                            onPressed: _isClearingHistory
-                                ? null
-                                : () => safeUnawaited(_confirmClearHistory()),
-                            icon: const Icon(Icons.delete_sweep, size: 16),
-                            label: const Text('全削除'),
-                          ),
-                      ],
+                          if (_refreshError != null ||
+                              _feedbackError != null) ...[
+                            const SizedBox(height: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.errorContainer,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.error_outline,
+                                    size: 16,
+                                    color: theme.colorScheme.onErrorContainer,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      _feedbackError ?? _refreshError!,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color:
+                                            theme.colorScheme.onErrorContainer,
+                                      ),
+                                    ),
+                                  ),
+                                  if (_refreshError != null)
+                                    TextButton(
+                                      onPressed: _isRefreshing
+                                          ? null
+                                          : _refreshHistory,
+                                      child: const Text('再試行'),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 8),
                     if (entries.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 28),
-                        child: Center(
-                          child: Text(
-                            '送信したプロンプトの履歴はまだありません。',
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 28),
+                          child: Center(
+                            child: Text(
+                              '送信したプロンプトの履歴はまだありません。',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
                             ),
                           ),
                         ),
                       )
                     else
-                      Flexible(
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: entries.length,
-                          separatorBuilder: (_, _) => const Divider(height: 1),
-                          itemBuilder: (context, index) {
-                            final item = entries[index];
-                            final isDeleting =
-                                _isClearingHistory ||
-                                _pendingDeleteIds.contains(item.id);
-                            return ListTile(
-                              contentPadding: const EdgeInsets.symmetric(
-                                vertical: 2,
-                              ),
-                              title: Text(
-                                item.prompt,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Padding(
-                                padding: const EdgeInsets.only(top: 4),
-                                child: Wrap(
-                                  spacing: 6,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      _formatter.format(item.usedAt),
-                                      style: theme.textTheme.labelSmall
-                                          ?.copyWith(
-                                            color: theme
-                                                .colorScheme
-                                                .onSurfaceVariant,
-                                          ),
+                      SliverList.separated(
+                        itemCount: entries.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (context, index) {
+                          final item = entries[index];
+                          final isDeleting =
+                              _isClearingHistory ||
+                              _pendingDeleteIds.contains(item.id);
+                          return ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 2,
+                            ),
+                            title: Text(
+                              item.prompt,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Wrap(
+                                spacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    _formatter.format(item.usedAt),
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
                                     ),
-                                    FilledButton.tonal(
-                                      onPressed: () {
-                                        _applyPromptText(
-                                          promptController,
-                                          item.prompt,
-                                          append: false,
-                                        );
-                                        Navigator.of(widget.sheetContext).pop();
-                                      },
-                                      style: FilledButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                        tapTargetSize:
-                                            MaterialTapTargetSize.shrinkWrap,
-                                      ),
-                                      child: const Text('挿入'),
+                                  ),
+                                  FilledButton.tonal(
+                                    onPressed: () => _applyAndClose(
+                                      item.prompt,
+                                      append: false,
                                     ),
-                                    OutlinedButton(
-                                      onPressed: () {
-                                        _applyPromptText(
-                                          promptController,
-                                          item.prompt,
-                                          append: true,
-                                        );
-                                        Navigator.of(widget.sheetContext).pop();
-                                      },
-                                      style: OutlinedButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                        tapTargetSize:
-                                            MaterialTapTargetSize.shrinkWrap,
-                                      ),
-                                      child: const Text('追記'),
+                                    style: FilledButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
                                     ),
-                                  ],
-                                ),
+                                    child: const Text('挿入'),
+                                  ),
+                                  OutlinedButton(
+                                    onPressed: () => _applyAndClose(
+                                      item.prompt,
+                                      append: true,
+                                    ),
+                                    style: OutlinedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: const Text('追記'),
+                                  ),
+                                ],
                               ),
-                              trailing: IconButton(
-                                tooltip: '履歴から削除',
-                                iconSize: 18,
-                                onPressed: isDeleting
-                                    ? null
-                                    : () => safeUnawaited(
-                                        _deleteEntry(item.id),
-                                      ),
-                                icon: const Icon(Icons.close),
-                              ),
-                            );
-                          },
-                        ),
+                            ),
+                            trailing: IconButton(
+                              tooltip: '履歴から削除',
+                              iconSize: 18,
+                              onPressed: isDeleting
+                                  ? null
+                                  : () => safeUnawaited(_deleteEntry(item.id)),
+                              icon: const Icon(Icons.close),
+                            ),
+                          );
+                        },
                       ),
                   ],
                 ),

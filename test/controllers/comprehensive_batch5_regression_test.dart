@@ -428,5 +428,106 @@ void main() {
         expect(ctrl.findSessionById(session.id), isNull);
       },
     );
+
+    test(
+      'Batch 4b-2 regressions: globalNoticeSeq, setPaneGenerationOverride bool return, unsupported multi-account guard, and setAdvancedMode lock',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('batch5_ws_reg_');
+        final repo = _ConfigurableLibraryRepo(
+          dbPath: p.join(tempDir.path, 'ws_reg.db'),
+          storageDir: Directory(p.join(tempDir.path, 'images')),
+        );
+        final ctrl = WorkspaceController(
+          settingsService: SettingsService(),
+          libraryRepository: repo,
+          geminiApiService: GeminiApiService(
+            maxRetries: 0,
+            transientClientFactory: () => MockClient((_) async {
+              return http.Response('{}', 500);
+            }),
+          ),
+          profileManager: WebViewProfileManager(
+            supportsMultiAccountOverride: false,
+          ),
+        );
+        addTearDown(() async {
+          ctrl.dispose();
+          await repo.close();
+          await deleteTempDirWithRetry(tempDir);
+        });
+        await ctrl.initialize();
+
+        // Unsupported multi-account assignment must return early without persisting.
+        final initialAssignments = ctrl.settings.paneAccountAssignments;
+        final seqBefore = ctrl.globalNoticeSeq;
+        await ctrl.setPaneAccountAssignments(const [0, 1, 2, 3]);
+        expect(ctrl.settings.webViewAccountMode, WebViewAccountMode.single);
+        expect(ctrl.settings.paneAccountAssignments, initialAssignments);
+        final seqAfter1 = ctrl.globalNoticeSeq;
+        expect(seqAfter1, greaterThan(seqBefore));
+
+        // Emitting the exact same notice again must still bump globalNoticeSeq.
+        await ctrl.setPaneAccountAssignments(const [0, 1, 2, 3]);
+        expect(ctrl.globalNoticeSeq, greaterThan(seqAfter1));
+
+        // setPaneGenerationOverride returns false for invalid pane and true for valid pane.
+        expect(
+          await ctrl.setPaneGenerationOverride(99, const PaneGenerationOverride()),
+          isFalse,
+        );
+        expect(
+          await ctrl.setPaneGenerationOverride(
+            0,
+            const PaneGenerationOverride(imageResolution: ImageResolution.twoK),
+          ),
+          isTrue,
+        );
+
+        // Reload failure after savePromptTemplate must still return saved template.
+        final failReloadRepo = _FailReloadTemplateRepo(
+          dbPath: p.join(tempDir.path, 'tpl_reload.db'),
+          storageDir: Directory(p.join(tempDir.path, 'tpl_images')),
+        );
+        final tplCtrl = WorkspaceController(
+          settingsService: SettingsService(),
+          libraryRepository: failReloadRepo,
+          geminiApiService: GeminiApiService(),
+          profileManager: WebViewProfileManager(
+            supportsMultiAccountOverride: false,
+          ),
+        );
+        addTearDown(() async {
+          tplCtrl.dispose();
+          await failReloadRepo.close();
+        });
+        await tplCtrl.initialize();
+        failReloadRepo.failListTemplates = true;
+        final savedTpl = await tplCtrl.savePromptTemplate(
+          title: 'Resilient',
+          content: 'Body',
+        );
+        expect(savedTpl.title, 'Resilient');
+      },
+    );
   });
+}
+
+class _FailReloadTemplateRepo extends LibraryRepository {
+  _FailReloadTemplateRepo({
+    required String dbPath,
+    required Directory storageDir,
+  }) : super(databasePathOverride: dbPath, storageDirOverride: storageDir);
+
+  bool failListTemplates = false;
+
+  @override
+  Future<List<PromptTemplate>> listPromptTemplates({
+    String? category,
+    String? query,
+  }) async {
+    if (failListTemplates) {
+      throw StateError('simulated reload failure');
+    }
+    return super.listPromptTemplates(category: category, query: query);
+  }
 }

@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import '../controllers/workspace_controller.dart';
 import '../models/app_settings.dart';
 import '../models/generation_models.dart';
+import '../services/gemini_api_service.dart';
+import '../utils/text_utils.dart';
 import 'image_export_actions.dart';
 import 'pane_override_dialog.dart';
 import 'review_action_buttons.dart';
@@ -118,7 +120,7 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
               : toggleStatus);
     final nextFavorite = toggleFavorite ? !base.isFavorite : null;
 
-    _pendingReviewIds.add(recordId);
+    setState(() => _pendingReviewIds.add(recordId));
     try {
       await runGuardedUiAction(
         context,
@@ -130,7 +132,9 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
         errorPrefix: errorPrefix,
       );
     } finally {
-      if (identical(widget.controller, targetController)) {
+      if (mounted && identical(widget.controller, targetController)) {
+        setState(() => _pendingReviewIds.remove(recordId));
+      } else if (identical(widget.controller, targetController)) {
         _pendingReviewIds.remove(recordId);
       }
     }
@@ -161,11 +165,12 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
     GeneratedImageRecord record,
   ) {
     final result = controller.addGeneratedImageToReferences(record);
+    const maxRefs = GeminiApiService.maxReferenceImageCount;
     final msg = switch (result) {
       AddToReferenceResult.added =>
-        '参照画像に追加しました（${controller.referenceImages.length}/14枚）。',
+        '参照画像に追加しました（${controller.referenceImages.length}/$maxRefs枚）。',
       AddToReferenceResult.duplicate => 'この画像は既に参照画像に追加されています。',
-      AddToReferenceResult.limitReached => '参照画像は最大14枚までです。',
+      AddToReferenceResult.limitReached => '参照画像は最大$maxRefs枚までです。',
       AddToReferenceResult.missingFile => '元画像ファイルが見つかりませんでした。',
       AddToReferenceResult.busy =>
         controller.lastGlobalNotice ?? '生成中は参照画像を追加できません。',
@@ -210,7 +215,9 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
     Color borderColor = controller.targetPanes[paneIndex]
         ? theme.colorScheme.primary.withValues(alpha: 0.65)
         : theme.dividerColor;
-    if (record?.status == ReviewStatus.picked) {
+    if (state.apiError != null) {
+      borderColor = theme.colorScheme.error;
+    } else if (record?.status == ReviewStatus.picked) {
       borderColor = pickedAccent;
     } else if (record?.status == ReviewStatus.rejected) {
       borderColor = theme.colorScheme.error;
@@ -238,7 +245,9 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                 final showTune = controller.isAdvancedMode;
                 final showCancel =
                     isBusy && controller.isPaneApiCancellable(paneIndex);
-                final showNullRefresh = record == null;
+                final showImageActions =
+                    record != null && state.apiError == null;
+                final showNullRefresh = !showImageActions;
                 final paneOverride = controller.paneOverrideForPane(paneIndex);
                 final overridePreset = paneOverride?.modelId != null
                     ? GeminiImageModelPreset.findByModelId(
@@ -256,7 +265,7 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                     showTune &&
                     paneOverride != null &&
                     remainingWidth >=
-                        (record != null ? 160.0 : 64.0) * textScale;
+                        (showImageActions ? 160.0 : 64.0) * textScale;
                 final badgeMaxWidth = 72.0 * textScale;
                 final reservedBadgeWidth = showOverrideBadge
                     ? (badgeMaxWidth + 4.0)
@@ -352,11 +361,13 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                               ),
                       ),
                     ],
-                    if (record != null)
+                    if (showImageActions)
                       ReviewActionButtons(
                         record: record,
                         compact: compactActions,
                         foldUtilityActions: foldUtilityActions,
+                        reviewEnabled: !_pendingReviewIds.contains(record.id),
+                        isUpdatingReview: _pendingReviewIds.contains(record.id),
                         usesShareSheet:
                             controller.imagePlatformActions.usesShareSheet,
                         onTogglePicked: () => safeUnawaited(
@@ -384,11 +395,11 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                             _handleAddToReference(context, record),
                         onCopyOrShare: () =>
                             _handleCopyOrShare(context, record),
-                        onDownload: _isExporting
-                            ? null
-                            : () => safeUnawaited(
-                                _handleDownload(context, record),
-                              ),
+                        onDownload: () => safeUnawaited(
+                          _handleDownload(context, record),
+                        ),
+                        downloadEnabled: !_isExporting,
+                        isDownloading: _isExporting,
                         onRegenerate: () => runGuardedUiAction(
                           context,
                           () => controller.regenerateSingleApiPane(
@@ -420,7 +431,7 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                         onPressed: () =>
                             controller.cancelSingleApiPane(paneIndex),
                       ),
-                    if (record == null)
+                    if (showNullRefresh)
                       IconButton(
                         tooltip: 'この画面のみ再生成',
                         iconSize: 18,
@@ -504,7 +515,7 @@ class _ApiPaneCardState extends State<_ApiPaneCard> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  state.apiError!,
+                  sanitizeTextForDisplay(state.apiError!),
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.error,

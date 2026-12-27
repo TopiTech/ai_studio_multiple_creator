@@ -8,6 +8,7 @@ import 'package:ai_studio_multiple_creator/services/gemini_api_service.dart';
 import 'package:ai_studio_multiple_creator/services/image_platform_actions.dart';
 import 'package:ai_studio_multiple_creator/services/library_repository.dart';
 import 'package:ai_studio_multiple_creator/services/settings_service.dart';
+import 'package:ai_studio_multiple_creator/services/webview_profile_manager.dart';
 import 'package:ai_studio_multiple_creator/utils/prompt_variation_utils.dart';
 import 'package:ai_studio_multiple_creator/utils/reference_image_compressor.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -307,6 +308,140 @@ void main() {
       expect(res.usageMetadata!.candidatesTokenCount, 20);
       expect(res.usageMetadata!.thoughtsTokenCount, 5);
       expect(res.usageMetadata!.totalTokenCount, 35);
+    });
+
+    test('Batch 3 regressions: SettingsService migration/clear, sanitizeFileName bidi, updateImageReview count, and optimizePrompt thinkingBudget', () async {
+      // Invalid legacy API key is dropped during migration.
+      SharedPreferences.setMockInitialValues({
+        'gemini_api_key': 'bad key with\nnewline',
+      });
+      final memStorage = InMemorySecureStorage();
+      final settingsSvc = SettingsService(secureStorage: memStorage);
+      final loadedSettings = await settingsSvc.load();
+      expect(loadedSettings.geminiApiKey, isEmpty);
+      expect(memStorage.values.containsKey('gemini_api_key'), isFalse);
+
+      // clearApiKey: true succeeds even if initial read failed.
+      final failFirst = _FailFirstReadSecureStorage('AIzaExistingValidKey');
+      final lockedSvc = SettingsService(secureStorage: failFirst);
+      await lockedSvc.load();
+      await lockedSvc.save(const AppSettings(geminiApiKey: ''), clearApiKey: true);
+      expect(failFirst.storedKey, isNull);
+
+      // sanitizeFileName strips zero-width and bidi markers.
+      final cleanedName = ImagePlatformActions.sanitizeFileName(
+        'photo\u200B\u200F\uFEFF.png',
+      );
+      expect(cleanedName, isNot(contains('\u200B')));
+      expect(cleanedName, isNot(contains('\u200F')));
+      expect(cleanedName, isNot(contains('\uFEFF')));
+
+      // WebViewProfileManager.clearAccountCookies rejects out-of-range accountIndex.
+      final pm = WebViewProfileManager(supportsMultiAccountOverride: false);
+      addTearDown(pm.dispose);
+      expect(() => pm.clearAccountCookies(-1), throwsRangeError);
+      expect(() => pm.clearAccountCookies(99), throwsRangeError);
+
+      // LibraryRepository.updateImageReview returns updated row count.
+      final tempDir = await Directory.systemTemp.createTemp('batch3_reg_');
+      final repo = LibraryRepository(
+        databasePathOverride: p.join(tempDir.path, 'reg.db'),
+        storageDirOverride: Directory(p.join(tempDir.path, 'images')),
+        databaseFactoryOverride: databaseFactoryFfi,
+      );
+      addTearDown(() async {
+        await repo.close();
+        await deleteTempDirWithRetry(tempDir);
+      });
+      expect(
+        await repo.updateImageReview(
+          imageId: 'nonexistent-id',
+          status: ReviewStatus.picked,
+        ),
+        0,
+      );
+      final session = await repo.createSession(
+        prompt: 'review count',
+        referenceImagePaths: const [],
+        sourceMode: WorkspaceMode.api,
+        modelId: AppSettings.defaultApiModelId,
+        aspectRatio: '1:1',
+      );
+      final rec = await repo.saveImageBytes(
+        sessionId: session.id,
+        paneIndex: 0,
+        bytes: valid1x1Png,
+        mimeType: 'image/png',
+        sourceMode: WorkspaceMode.api,
+        modelId: AppSettings.defaultApiModelId,
+      );
+      expect(
+        await repo.updateImageReview(
+          imageId: rec.id,
+          status: ReviewStatus.picked,
+        ),
+        1,
+      );
+
+      // optimizePrompt omits thinkingBudget: 0 for gemini-2.5-flash-image.
+      String? capturedBody;
+      final apiService = GeminiApiService(
+        httpClient: MockClient((req) async {
+          capturedBody = req.body;
+          return http.Response(
+            jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': 'refined prompt'},
+                    ],
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(apiService.dispose);
+      final optRes = await apiService.optimizePrompt(
+        apiKey: 'AIzaValidKey',
+        prompt: 'test prompt',
+        modelId: 'gemini-2.5-flash-image',
+      );
+      expect(optRes.isSuccess, isTrue);
+      final decodedBody = jsonDecode(capturedBody!) as Map<String, dynamic>;
+      final genCfg = decodedBody['generationConfig'] as Map<String, dynamic>;
+      expect(genCfg.containsKey('thinkingConfig'), isFalse);
+
+      // Unsupported reference MIME is rejected before making any HTTP call.
+      var httpCalls = 0;
+      final rejectingApi = GeminiApiService(
+        httpClient: MockClient((_) async {
+          httpCalls++;
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(rejectingApi.dispose);
+      final badRef = File(p.join(tempDir.path, 'notes.pdf'));
+      await badRef.writeAsBytes(const [0x25, 0x50, 0x44, 0x46]);
+      final badRes = await rejectingApi.generateSingleImage(
+        paneIndex: 0,
+        apiKey: 'AIzaValidKey',
+        modelId: AppSettings.defaultApiModelId,
+        prompt: 'use bad ref',
+        referenceImages: [
+          ReferenceImageItem(
+            filePath: badRef.path,
+            fileName: 'notes.pdf',
+            mimeType: '',
+          ),
+        ],
+        aspectRatio: '1:1',
+      );
+      expect(badRes.isSuccess, isFalse);
+      expect(httpCalls, 0);
     });
   });
 }

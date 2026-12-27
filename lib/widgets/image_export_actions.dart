@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../controllers/workspace_controller.dart';
 import '../models/generation_models.dart';
 import '../services/library_repository.dart';
+import '../utils/text_utils.dart';
 
 typedef PickDirectoryCallback = Future<Uri?> Function({String? dialogTitle});
 
@@ -38,7 +39,7 @@ Future<bool> saveSingleGeneratedImage(
   } catch (e) {
     if (!context.mounted) return false;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('画像の保存に失敗しました: $e')),
+      SnackBar(content: Text('画像の保存に失敗しました: ${sanitizeErrorForUi(e)}')),
     );
     return false;
   }
@@ -90,7 +91,7 @@ Future<int> _runDirectoryExportWithPicker(
   } catch (e) {
     if (!context.mounted) return 0;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('$errorPrefix: $e')),
+      SnackBar(content: Text('$errorPrefix: ${sanitizeErrorForUi(e)}')),
     );
     return 0;
   }
@@ -269,11 +270,14 @@ Future<int> exportMultipleSessionsWithPicker(
     return 0;
   }
 
-  List<GenerationSession> resolveFreshSessions() {
+  Future<List<GenerationSession>> resolveFreshSessions() async {
     final fresh = <GenerationSession>[];
     for (final s in sessions) {
       if (controller.library.isSessionDeleted(s.id)) continue;
-      final latest = controller.findSessionById(s.id) ?? s;
+      final latest =
+          controller.findSessionById(s.id) ??
+          await controller.loadSessionById(s.id);
+      if (controller.library.isSessionDeleted(s.id) || latest == null) continue;
       final count = pickedOnly ? latest.pickedCount : latest.images.length;
       if (count > 0) {
         fresh.add(latest);
@@ -292,8 +296,8 @@ Future<int> exportMultipleSessionsWithPicker(
         ? '一括書き出し（採用画像）の出力先を選択'
         : '一括書き出し（全画像）の出力先を選択',
     pickDirectoryOverride: pickDirectoryOverride,
-    onFileDirectory: (dirPath) {
-      final freshSessions = resolveFreshSessions();
+    onFileDirectory: (dirPath) async {
+      final freshSessions = await resolveFreshSessions();
       exportedSessionCount = freshSessions.length;
       if (freshSessions.isEmpty) {
         throw StateError(
@@ -306,8 +310,8 @@ Future<int> exportMultipleSessionsWithPicker(
         pickedOnly: pickedOnly,
       );
     },
-    onSafTreeUri: (treeUri) {
-      final freshSessions = resolveFreshSessions();
+    onSafTreeUri: (treeUri) async {
+      final freshSessions = await resolveFreshSessions();
       exportedSessionCount = freshSessions.length;
       if (freshSessions.isEmpty) {
         throw StateError(

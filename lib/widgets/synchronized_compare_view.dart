@@ -6,7 +6,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
 import '../models/generation_models.dart';
+import '../services/gemini_api_service.dart';
 import '../services/library_repository.dart';
+import '../utils/text_utils.dart';
 import 'image_export_actions.dart';
 import 'review_action_buttons.dart';
 import 'safe_file_image.dart';
@@ -93,6 +95,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
   bool _isPropagatingTransform = false;
   int _lastInteractedPaneIndex = 0;
   bool _isLoadingSession = false;
+  String? _loadError;
   int _loadSeq = 0;
   bool _isExporting = false;
   bool _isRestoring = false;
@@ -155,6 +158,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
 
   void _loadSessionIfNeeded() {
     final seq = ++_loadSeq;
+    _loadError = null;
     if (widget.controller.findSessionById(widget.sessionId) == null) {
       _isLoadingSession = true;
       safeUnawaited(_loadSessionAsync(seq));
@@ -166,10 +170,18 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
   Future<void> _loadSessionAsync(int seq) async {
     try {
       await widget.controller.loadSessionById(widget.sessionId);
+      if (mounted && seq == _loadSeq) {
+        _loadError = null;
+      }
     } catch (e) {
       if (mounted && seq == _loadSeq) {
-        ScaffoldMessenger.maybeOf(context)
-            ?.showSnackBar(SnackBar(content: Text('セッションの読み込みに失敗しました: $e')));
+        final safeErr = sanitizeErrorForUi(e);
+        _loadError = safeErr;
+        if (_findSession() != null) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(content: Text('セッションの読み込みに失敗しました: $safeErr')),
+          );
+        }
       }
     } finally {
       if (mounted && seq == _loadSeq) {
@@ -182,11 +194,12 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
   }
 
   void _propagateTransformFrom(int sourceIndex) {
+    final clampedIndex = sourceIndex.clamp(0, _transformControllers.length - 1);
     _isPropagatingTransform = true;
     try {
-      final matrix = _transformControllers[sourceIndex].value.clone();
+      final matrix = _transformControllers[clampedIndex].value.clone();
       for (var j = 0; j < _transformControllers.length; j++) {
-        if (j != sourceIndex) {
+        if (j != clampedIndex) {
           _transformControllers[j].value = matrix.clone();
         }
       }
@@ -206,6 +219,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
     required String? imageId,
     required int fallbackIndex,
   }) {
+    if (images.isEmpty) return 0;
     if (imageId != null) {
       final found = images.indexWhere((img) => img.id == imageId);
       if (found >= 0) return found;
@@ -237,7 +251,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
               : toggleStatus);
     final nextFavorite = toggleFavorite ? !base.isFavorite : null;
 
-    _pendingReviewIds.add(recordId);
+    setState(() => _pendingReviewIds.add(recordId));
     try {
       await runGuardedUiAction(
         context,
@@ -249,7 +263,9 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
         errorPrefix: errorPrefix,
       );
     } finally {
-      if (identical(widget.controller, targetController)) {
+      if (mounted && identical(widget.controller, targetController)) {
+        setState(() => _pendingReviewIds.remove(recordId));
+      } else if (identical(widget.controller, targetController)) {
         _pendingReviewIds.remove(recordId);
       }
       _requestCompareFocus();
@@ -261,10 +277,13 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
     bool compact = false,
     bool foldUtilityActions = false,
   }) {
+    final isUpdating = _pendingReviewIds.contains(record.id);
     return ReviewActionButtons(
       record: record,
       compact: compact,
       foldUtilityActions: foldUtilityActions,
+      reviewEnabled: !isUpdating,
+      isUpdatingReview: isUpdating,
       usesShareSheet: widget.controller.imagePlatformActions.usesShareSheet,
       onTogglePicked: () => safeUnawaited(
         _updateCompareReview(
@@ -290,9 +309,9 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
       onEditNote: () => _editNote(record),
       onAddToReference: () => _handleAddToReference(record),
       onCopyOrShare: () => _handleCopyOrShare(record),
-      onDownload: _isExporting
-          ? null
-          : () => safeUnawaited(_downloadSingle(record)),
+      onDownload: () => safeUnawaited(_downloadSingle(record)),
+      downloadEnabled: !_isExporting,
+      isDownloading: _isExporting,
     );
   }
 
@@ -413,11 +432,12 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
 
   void _handleAddToReference(GeneratedImageRecord record) {
     final result = widget.controller.addGeneratedImageToReferences(record);
+    const maxRefs = GeminiApiService.maxReferenceImageCount;
     final msg = switch (result) {
       AddToReferenceResult.added =>
-        '参照画像に追加しました（${widget.controller.referenceImages.length}/14枚）。',
+        '参照画像に追加しました（${widget.controller.referenceImages.length}/$maxRefs枚）。',
       AddToReferenceResult.duplicate => 'この画像は既に参照画像に追加されています。',
-      AddToReferenceResult.limitReached => '参照画像は最大14枚までです。',
+      AddToReferenceResult.limitReached => '参照画像は最大$maxRefs枚までです。',
       AddToReferenceResult.missingFile => '元画像ファイルが見つかりませんでした。',
       AddToReferenceResult.busy =>
         widget.controller.lastGlobalNotice ?? '生成中は参照画像を追加できません。',
@@ -460,7 +480,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
   Future<void> _restoreToWorkspace(GenerationSession session) async {
     if (_isRestoring) return;
     final targetController = widget.controller;
-    final prevNotice = targetController.lastGlobalNotice;
+    final prevNoticeSeq = targetController.globalNoticeSeq;
     setState(() => _isRestoring = true);
     try {
       await runGuardedUiAction(context, () async {
@@ -470,7 +490,9 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
         if (!mounted || !identical(widget.controller, targetController)) return;
         if (result == null) {
           final notice = targetController.lastGlobalNotice;
-          if (notice != null && notice.isNotEmpty && notice != prevNotice) {
+          if (notice != null &&
+              notice.isNotEmpty &&
+              targetController.globalNoticeSeq != prevNoticeSeq) {
             ScaffoldMessenger.maybeOf(context)
                 ?.showSnackBar(SnackBar(content: Text(notice)));
           }
@@ -503,50 +525,57 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
       _requestCompareFocus();
       return;
     }
-    setState(() => _quadPageIndex = clamped);
+    setState(() {
+      _quadPageIndex = clamped;
+      _lastInteractedPaneIndex = 0;
+    });
     _requestCompareFocus();
   }
 
   bool get _isFlickerShowingB =>
       _flickerSpaceHeld ? !_flickerToggledB : _flickerToggledB;
 
-  void _handleKeyEvent(KeyEvent event, List<GeneratedImageRecord> images) {
+  KeyEventResult _handleKeyEvent(
+    FocusNode node,
+    KeyEvent event,
+    List<GeneratedImageRecord> images,
+  ) {
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.space &&
         event is KeyUpEvent &&
         _flickerSpaceHeld) {
       setState(() => _flickerSpaceHeld = false);
-      return;
+      return KeyEventResult.handled;
     }
-    if (ModalRoute.of(context)?.isCurrent != true) return;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
 
     final hardware = HardwareKeyboard.instance;
     final hasModifier =
         hardware.isControlPressed ||
         hardware.isAltPressed ||
         hardware.isMetaPressed;
+    final hasShift = hardware.isShiftPressed;
 
     if (_viewMode == CompareViewMode.sideBySide &&
         _abSubMode == AbCompareSubMode.flicker &&
         key == LogicalKeyboardKey.space) {
-      if (event is KeyDownEvent && !hasModifier && !_flickerSpaceHeld) {
-        setState(() => _flickerSpaceHeld = true);
+      if (event is KeyDownEvent && !hasModifier && !hasShift) {
+        if (!_flickerSpaceHeld) {
+          setState(() => _flickerSpaceHeld = true);
+        }
+        return KeyEventResult.handled;
       }
-      return;
+      if (event is KeyRepeatEvent && !hasModifier && !hasShift) {
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
     }
 
-    if (event is! KeyDownEvent) return;
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
     if (hasModifier) {
-      return;
-    }
-
-    if (key == LogicalKeyboardKey.keyZ) {
-      _resetZoom(restoreFocus: true);
-      return;
-    }
-    if (key == LogicalKeyboardKey.keyS) {
-      _toggleSyncZoom();
-      return;
+      return KeyEventResult.ignored;
     }
 
     final pageCount = _quadPageCount(images.length);
@@ -554,12 +583,27 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
     if (_viewMode == CompareViewMode.quad && pageCount > 1) {
       if (key == LogicalKeyboardKey.bracketLeft || event.character == '[') {
         _setQuadPage(safePage - 1, pageCount);
-        return;
+        return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.bracketRight || event.character == ']') {
         _setQuadPage(safePage + 1, pageCount);
-        return;
+        return KeyEventResult.handled;
       }
+    }
+
+    if (hasShift) return KeyEventResult.ignored;
+
+    if (key == LogicalKeyboardKey.keyZ) {
+      _resetZoom(restoreFocus: true);
+      return KeyEventResult.handled;
+    }
+    final supportsSyncZoom =
+        _viewMode == CompareViewMode.quad ||
+        (_viewMode == CompareViewMode.sideBySide &&
+            _abSubMode != AbCompareSubMode.flicker);
+    if (key == LogicalKeyboardKey.keyS && supportsSyncZoom) {
+      _toggleSyncZoom();
+      return KeyEventResult.handled;
     }
 
     final digitIndex = switch (key) {
@@ -569,7 +613,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
       LogicalKeyboardKey.digit4 || LogicalKeyboardKey.numpad4 => 3,
       _ => -1,
     };
-    if (digitIndex < 0 || images.isEmpty) return;
+    if (digitIndex < 0 || images.isEmpty) return KeyEventResult.ignored;
 
     GeneratedImageRecord? target;
     switch (_viewMode) {
@@ -612,7 +656,9 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
           errorPrefix: '採用状態の更新に失敗しました',
         ),
       );
+      return KeyEventResult.handled;
     }
+    return KeyEventResult.ignored;
   }
 
   @override
@@ -627,6 +673,33 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
             body: Center(
               child: _isLoadingSession
                   ? const CircularProgressIndicator()
+                  : _loadError != null
+                  ? Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.error_outline,
+                            size: 40,
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'セッションの読み込みに失敗しました: $_loadError',
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              setState(_loadSessionIfNeeded);
+                            },
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('再試行'),
+                          ),
+                        ],
+                      ),
+                    )
                   : const Text('セッションが見つかりません。'),
             ),
           );
@@ -646,10 +719,10 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
           CompareViewMode.single => 'ショートカット: [1] 採用切替 / [Z] ズーム解除',
         };
 
-        return KeyboardListener(
+        return Focus(
           focusNode: _focusNode,
           autofocus: true,
-          onKeyEvent: (event) => _handleKeyEvent(event, images),
+          onKeyEvent: (node, event) => _handleKeyEvent(node, event, images),
           child: Scaffold(
             appBar: AppBar(
               title: Text(
@@ -681,10 +754,18 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
                         )
                       : const Icon(Icons.file_download_outlined),
                   onSelected: (value) {
-                    if (value == 'single' && images.isNotEmpty) {
+                    final freshSession = _findSession();
+                    final freshImages = freshSession?.images ?? const [];
+                    if (freshSession == null) {
+                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                        const SnackBar(content: Text('対象のセッションが削除されました。')),
+                      );
+                      return;
+                    }
+                    if (value == 'single' && freshImages.isNotEmpty) {
                       final idx = _viewMode == CompareViewMode.single
                           ? _resolveImageIndex(
-                              images,
+                              freshImages,
                               imageId: _selectedSingleImageId,
                               fallbackIndex: _selectedSingleIndex,
                             )
@@ -692,26 +773,26 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
                                 ? (_abSubMode == AbCompareSubMode.flicker &&
                                           _isFlickerShowingB
                                       ? _resolveImageIndex(
-                                          images,
+                                          freshImages,
                                           imageId: _compareImageIdB,
                                           fallbackIndex: _compareIndexB,
                                         )
                                       : _resolveImageIndex(
-                                          images,
+                                          freshImages,
                                           imageId: _compareImageIdA,
                                           fallbackIndex: _compareIndexA,
                                         ))
                                 : (_quadPageIndex.clamp(
                                         0,
-                                        _quadPageCount(images.length) - 1,
+                                        _quadPageCount(freshImages.length) - 1,
                                       ) *
                                       4)
-                                      .clamp(0, images.length - 1));
-                      safeUnawaited(_downloadSingle(images[idx]));
+                                      .clamp(0, freshImages.length - 1));
+                      safeUnawaited(_downloadSingle(freshImages[idx]));
                     } else if (value == 'picked') {
-                      _exportSession(session, pickedOnly: true);
+                      _exportSession(freshSession, pickedOnly: true);
                     } else if (value == 'all') {
-                      _exportSession(session, pickedOnly: false);
+                      _exportSession(freshSession, pickedOnly: false);
                     }
                   },
                   itemBuilder: (_) => [
@@ -1234,7 +1315,7 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
           child: Row(
             children: [
               Text('A', style: theme.textTheme.labelMedium),
@@ -1249,6 +1330,30 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
                 ),
               ),
               Text('B', style: theme.textTheme.labelMedium),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 6,
+            alignment: WrapAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('A: ', style: theme.textTheme.labelMedium),
+                  _buildReviewButtons(recordA, compact: true),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('B: ', style: theme.textTheme.labelMedium),
+                  _buildReviewButtons(recordB, compact: true),
+                ],
+              ),
             ],
           ),
         ),
@@ -1282,8 +1387,8 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
         child: Column(
           children: [
             Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
+              constraints: const BoxConstraints(minHeight: 40),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
               color: theme.colorScheme.surfaceContainerHighest,
               child: LayoutBuilder(
                 builder: (context, constraints) {
@@ -1310,17 +1415,23 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
                               ),
                             ),
                             const SizedBox(width: 8),
-                            FilledButton.tonalIcon(
-                              onPressed: () {
-                                setState(
-                                  () => _flickerToggledB = !_flickerToggledB,
-                                );
-                                _requestCompareFocus();
-                              },
-                              icon: const Icon(Icons.swap_horiz, size: 16),
-                              label: const Text('A/B 切替'),
-                              style: FilledButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
+                            Flexible(
+                              child: FilledButton.tonalIcon(
+                                onPressed: () {
+                                  setState(
+                                    () => _flickerToggledB = !_flickerToggledB,
+                                  );
+                                  _requestCompareFocus();
+                                },
+                                icon: const Icon(Icons.swap_horiz, size: 16),
+                                label: const Text(
+                                  'A/B 切替',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
                               ),
                             ),
                           ],
@@ -1430,8 +1541,8 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
       child: Column(
         children: [
           Container(
-            height: 36,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            constraints: const BoxConstraints(minHeight: 36),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             color: theme.colorScheme.surfaceContainerHighest,
             child: LayoutBuilder(
               builder: (context, constraints) {
@@ -1473,8 +1584,14 @@ class _SynchronizedCompareViewState extends State<SynchronizedCompareView> {
                 child: Image(
                   image: _compareImageProvider(record.filePath),
                   fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) =>
-                      const Icon(Icons.broken_image, size: 40),
+                  errorBuilder: (_, _, _) => const Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.broken_image, size: 40),
+                      SizedBox(height: 6),
+                      Text('画像を読み込めません'),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1555,12 +1672,14 @@ class _NoteEditDialogState extends State<_NoteEditDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: Text('画面 ${widget.paneIndex + 1} の精査メモ'),
-      content: TextField(
-        controller: _textCtrl,
-        maxLines: 4,
-        decoration: const InputDecoration(
-          hintText: '例: 指の描写が自然、ロゴ文字に軽微な崩れあり 等',
-          border: OutlineInputBorder(),
+      content: SingleChildScrollView(
+        child: TextField(
+          controller: _textCtrl,
+          maxLines: 4,
+          decoration: const InputDecoration(
+            hintText: '例: 指の描写が自然、ロゴ文字に軽微な崩れあり 等',
+            border: OutlineInputBorder(),
+          ),
         ),
       ),
       actions: [

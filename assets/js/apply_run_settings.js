@@ -4,13 +4,34 @@ async function aiStudioApplyRunSettings(payload) {
     ? safePayload.selectors
     : {};
   const readyTimeoutMs = Math.min(Math.max(Number(safePayload.readyTimeoutMs) || 4000, 500), 10000);
+  __aiStudioEnsureAbortRegistry();
   const totalBudgetMs = Number(safePayload.totalTimeoutMs) > 0
     ? Number(safePayload.totalTimeoutMs)
     : (readyTimeoutMs + 8500);
-  let callDeadline = Date.now() + totalBudgetMs;
-  const isExpired = () => Date.now() >= callDeadline;
+  const enqueueDeadline = Date.now() + totalBudgetMs;
+  let callDeadline = enqueueDeadline;
+  const isSettingsAborted = () => {
+    if (safePayload.settingsEpoch === undefined || safePayload.settingsEpoch === null) {
+      return false;
+    }
+    if (
+      typeof window.__aiStudioRunSettingsEpoch === 'number' &&
+      window.__aiStudioRunSettingsEpoch > safePayload.settingsEpoch
+    ) {
+      return true;
+    }
+    if (
+      window.__aiStudioAbortedRunSettingsEpochs instanceof Set &&
+      window.__aiStudioAbortedRunSettingsEpochs.has(safePayload.settingsEpoch)
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const isExpired = () => Date.now() >= callDeadline || isSettingsAborted();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const boundedSleep = (ms) => {
+    if (isSettingsAborted()) return Promise.resolve();
     const remaining = callDeadline - Date.now();
     if (remaining <= 0) return Promise.resolve();
     return sleep(Math.min(ms, remaining));
@@ -21,26 +42,7 @@ async function aiStudioApplyRunSettings(payload) {
   }
 
   function getCleanText(el) {
-    if (!el) return '';
-    const parts = [];
-    const walk = (node) => {
-      if (!node) return;
-      if (node.nodeType === 3) {
-        const t = (node.nodeValue || '').trim();
-        if (t) parts.push(t);
-        return;
-      }
-      if (node.nodeType !== 1) return;
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
-      const cls = typeof node.className === 'string' ? node.className : '';
-      if (cls.includes('material-icons') || cls.includes('material-symbols')) return;
-      for (const child of node.childNodes) {
-        walk(child);
-      }
-    };
-    walk(el);
-    return parts.join(' ').replace(/\s+/g, ' ').trim();
+    return __aiStudioGetCleanText(el);
   }
 
   function findFirstVisible(list, root = document) {
@@ -222,11 +224,11 @@ async function aiStudioApplyRunSettings(payload) {
             return 500 + priority;
           }
           const withoutDims = t.replace(/\d{2,5}\s*[x×]\s*\d{2,5}/gi, ' ');
-          const standaloneRe = new RegExp('(?:^|[^a-z0-9:])' + escaped + '(?:$|[^a-z0-9:])', 'i');
+          const standaloneRe = new RegExp('(?:^|[^a-z0-9:])' + escaped + '(?:px)?(?:$|[^a-z0-9:])', 'i');
           if (standaloneRe.test(withoutDims)) return 500 + priority;
           continue;
         }
-        const numericRe = new RegExp('(?:^|[^a-z0-9:])' + escaped + '(?:$|[^a-z0-9:])', 'i');
+        const numericRe = new RegExp('(?:^|[^a-z0-9:])' + escaped + '(?:px)?(?:$|[^a-z0-9:])', 'i');
         if (numericRe.test(t)) return 500 + priority;
         continue;
       }
@@ -280,7 +282,7 @@ async function aiStudioApplyRunSettings(payload) {
     let lastResort = null;
     for (const s of selectors) {
       try {
-        const scopes = panel ? [panel, document] : [document];
+        const scopes = panel ? [panel] : [document];
         for (const scope of scopes) {
           const matches = scope.querySelectorAll(s);
           for (const el of matches) {
@@ -498,9 +500,6 @@ async function aiStudioApplyRunSettings(payload) {
       const curOpt = resolvedCtrl.options && resolvedCtrl.selectedIndex >= 0
         ? resolvedCtrl.options[resolvedCtrl.selectedIndex]
         : null;
-      if (curOpt && matchScore(curOpt.textContent + ' ' + curOpt.value, aliases) >= 500) {
-        return { status: 'already_set', current: (curOpt.textContent || '').trim() };
-      }
       let bestOpt = null;
       let bestScore = 0;
       for (const opt of Array.from(resolvedCtrl.options || [])) {
@@ -509,6 +508,10 @@ async function aiStudioApplyRunSettings(payload) {
           bestScore = score;
           bestOpt = opt;
         }
+      }
+      const alreadyThreshold = bestScore > 0 ? Math.min(500, bestScore) : 500;
+      if (curOpt && matchScore(curOpt.textContent + ' ' + curOpt.value, aliases) >= alreadyThreshold) {
+        return { status: 'already_set', current: (curOpt.textContent || '').trim() };
       }
       if (!bestOpt) return { status: 'option_not_found' };
       if (bestOpt.disabled) return { status: 'disabled' };
@@ -611,6 +614,10 @@ async function aiStudioApplyRunSettings(payload) {
           available: options.map((o) => getCleanText(o)).slice(0, 12),
         };
       }
+      if (matchScore(curText, aliases) >= Math.min(500, bestScore) && bestScore > 0) {
+        await dismissOverlay();
+        return { status: 'already_set', current: curText };
+      }
       if (isControlDisabled(bestOpt)) {
         await dismissOverlay();
         return { status: 'disabled' };
@@ -652,8 +659,9 @@ async function aiStudioApplyRunSettings(payload) {
   }
 
   const runOnce = async () => {
-    // Anchor execution deadline once queued ahead calls finish.
-    callDeadline = Date.now() + totalBudgetMs;
+    // Keep the enqueue-time hard deadline so stale queued calls expire instead
+    // of starting fresh after a caller timeout.
+    callDeadline = enqueueDeadline;
     const report = {
       panelFound: false,
       openedByScript: false,
@@ -666,6 +674,10 @@ async function aiStudioApplyRunSettings(payload) {
         safePayload.resolution || safePayload.thinkingLevel || safePayload.aspectRatio,
       );
       if (!hasAnyTarget) {
+        return JSON.stringify(report);
+      }
+      if (isSettingsAborted()) {
+        report.error = 'aborted';
         return JSON.stringify(report);
       }
       if (isExpired()) {
@@ -747,9 +759,7 @@ async function aiStudioApplyRunSettings(payload) {
     return JSON.stringify(report);
   };
 
-  const task = (window.__aiStudioRunSettingsQueue || Promise.resolve())
-    .catch(() => {})
-    .then(runOnce);
+  const task = __aiStudioEnqueuePaneAction(runOnce);
   window.__aiStudioRunSettingsQueue = task;
   return await task;
 }

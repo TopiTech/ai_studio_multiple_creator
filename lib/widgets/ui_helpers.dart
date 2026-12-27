@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../utils/text_utils.dart';
+
 /// Like [unawaited], but a failure in a fire-and-forget UI future is reported
 /// through [FlutterError.reportError] instead of surfacing as an unhandled
 /// async error (and is never silently swallowed).
@@ -88,9 +90,10 @@ Color accountOnAccentColor(ColorScheme scheme, int accountIndex) {
 String formatUsdCost(double usd, {int? minDecimals}) {
   if (!usd.isFinite || usd <= 0) return r'$0.00';
   final baseDecimals = usd >= 0.01 ? 2 : 3;
-  final decimals = (minDecimals != null && minDecimals > baseDecimals)
+  final rawDecimals = (minDecimals != null && minDecimals > baseDecimals)
       ? minDecimals
       : baseDecimals;
+  final decimals = rawDecimals.clamp(0, 20);
   return '\$${usd.toStringAsFixed(decimals)}';
 }
 
@@ -102,15 +105,21 @@ Future<bool> runGuardedUiAction(
   BuildContext context,
   Future<void> Function() action, {
   required String errorPrefix,
+  void Function(String message)? showSnackBar,
 }) async {
   try {
     await action();
     return true;
   } catch (e) {
     if (!context.mounted) return false;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('$errorPrefix: $e')),
-    );
+    final message = '$errorPrefix: ${sanitizeErrorForUi(e)}';
+    if (showSnackBar != null) {
+      showSnackBar(message);
+    } else {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+    }
     return false;
   }
 }

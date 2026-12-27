@@ -42,8 +42,11 @@ class _CaptureNotificationOverlayState
 
   late int _lastHandledSeq;
   final List<CapturedImageEvent> _activeEvents = [];
+  final List<CapturedImageEvent> _deferredEvents = [];
+  bool _truncatedBurst = false;
   bool _visible = false;
   bool _isExporting = false;
+  int _exportSeq = 0;
   bool _isCurrentRoute = true;
   Timer? _dismissTimer;
   int _appearKey = 0;
@@ -55,10 +58,69 @@ class _CaptureNotificationOverlayState
     widget.controller.addListener(_onControllerChanged);
   }
 
+  void _enqueueVisibleEvents(Iterable<CapturedImageEvent> events) {
+    for (final ev in events) {
+      if (!_visible ||
+          (_activeEvents.isNotEmpty &&
+              _activeEvents.last.sessionId != ev.sessionId)) {
+        _activeEvents.clear();
+        _truncatedBurst = false;
+        _appearKey++;
+      }
+      _activeEvents.removeWhere((e) => e.record.id == ev.record.id);
+      _activeEvents.add(ev);
+      if (_activeEvents.length > _maxBurstEvents) {
+        _activeEvents.removeAt(0);
+        _truncatedBurst = true;
+      }
+      _visible = true;
+    }
+    if (!_isExporting && _visible) {
+      _scheduleDismissTimer();
+    }
+  }
+
+  bool _isCoveredByPopupRoute() {
+    final route = ModalRoute.of(context);
+    if (route == null || route.isCurrent) return false;
+    final navigator = Navigator.maybeOf(context);
+    if (navigator == null) return false;
+    // Check if the route covering us is transient (PopupRoute) vs full-screen PageRoute.
+    var sawUs = false;
+    var coveredByPopup = false;
+    navigator.popUntil((r) {
+      if (identical(r, route)) {
+        sawUs = true;
+      } else if (!sawUs) {
+        if (r is PopupRoute) {
+          coveredByPopup = true;
+        } else if (r is PageRoute) {
+          coveredByPopup = false;
+        }
+      }
+      return true;
+    });
+    return coveredByPopup;
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
+    final nextIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    final becameCurrent = !_isCurrentRoute && nextIsCurrent;
+    _isCurrentRoute = nextIsCurrent;
+    if (becameCurrent && _deferredEvents.isNotEmpty) {
+      final pending = _deferredEvents.toList();
+      _deferredEvents.clear();
+      pending.removeWhere((e) {
+        final session = widget.controller.findSessionById(e.sessionId);
+        return session == null ||
+            !session.images.any((img) => img.id == e.record.id);
+      });
+      if (pending.isNotEmpty) {
+        _enqueueVisibleEvents(pending);
+      }
+    }
   }
 
   @override
@@ -70,8 +132,11 @@ class _CaptureNotificationOverlayState
       _dismissTimer?.cancel();
       _dismissTimer = null;
       _activeEvents.clear();
+      _deferredEvents.clear();
+      _truncatedBurst = false;
       _visible = false;
       _isExporting = false;
+      _exportSeq++;
       _lastHandledSeq = widget.controller.latestCapturedImage?.seq ?? 0;
       widget.controller.addListener(_onControllerChanged);
     } else if (oldWidget.autoDismissDuration != widget.autoDismissDuration &&
@@ -105,6 +170,7 @@ class _CaptureNotificationOverlayState
     setState(() {
       _visible = false;
       _activeEvents.clear();
+      _truncatedBurst = false;
     });
   }
 
@@ -132,26 +198,20 @@ class _CaptureNotificationOverlayState
     if (latest != null && latest.seq > _lastHandledSeq) {
       _lastHandledSeq = latest.seq;
       if (!_isCurrentRoute) {
+        if (_isCoveredByPopupRoute()) {
+          _deferredEvents.removeWhere((e) => e.record.id == latest.record.id);
+          _deferredEvents.add(latest);
+          if (_deferredEvents.length > _maxBurstEvents) {
+            _deferredEvents.removeAt(0);
+            _truncatedBurst = true;
+          }
+        }
         if (pruned) _dismiss();
         return;
       }
       setState(() {
-        if (!_visible ||
-            (_activeEvents.isNotEmpty &&
-                _activeEvents.last.sessionId != latest.sessionId)) {
-          _activeEvents.clear();
-          _appearKey++;
-        }
-        _activeEvents.removeWhere((e) => e.record.id == latest.record.id);
-        _activeEvents.add(latest);
-        if (_activeEvents.length > _maxBurstEvents) {
-          _activeEvents.removeAt(0);
-        }
-        _visible = true;
+        _enqueueVisibleEvents([latest]);
       });
-      if (!_isExporting) {
-        _scheduleDismissTimer();
-      }
       return;
     }
 
@@ -166,19 +226,21 @@ class _CaptureNotificationOverlayState
     if (_isExporting || _activeEvents.isEmpty) return;
     final target = _activeEvents.last.record;
     final targetController = widget.controller;
+    final exportSeq = ++_exportSeq;
     _dismissTimer?.cancel();
     setState(() => _isExporting = true);
     try {
       await saveSingleGeneratedImage(context, targetController, target);
     } finally {
       if (mounted) {
-        if (identical(widget.controller, targetController)) {
+        if (exportSeq == _exportSeq &&
+            identical(widget.controller, targetController)) {
           setState(() => _isExporting = false);
           if (_visible) {
             _scheduleDismissTimer();
           }
         }
-      } else {
+      } else if (exportSeq == _exportSeq) {
         _isExporting = false;
       }
     }
@@ -201,6 +263,7 @@ class _CaptureNotificationOverlayState
       await _downloadLatestSingle();
       return;
     }
+    final exportSeq = ++_exportSeq;
     _dismissTimer?.cancel();
     setState(() => _isExporting = true);
     try {
@@ -214,13 +277,14 @@ class _CaptureNotificationOverlayState
       );
     } finally {
       if (mounted) {
-        if (identical(widget.controller, targetController)) {
+        if (exportSeq == _exportSeq &&
+            identical(widget.controller, targetController)) {
           setState(() => _isExporting = false);
           if (_visible) {
             _scheduleDismissTimer();
           }
         }
-      } else {
+      } else if (exportSeq == _exportSeq) {
         _isExporting = false;
       }
     }
@@ -431,7 +495,11 @@ class _CaptureNotificationOverlayState
                             )
                           : const Icon(Icons.download, size: 16),
                       label: Text(
-                        count > 1 ? 'すべて保存 ($count枚)' : 'ダウンロード',
+                        count > 1
+                            ? (_truncatedBurst
+                                  ? '最新$count枚を保存'
+                                  : 'すべて保存 ($count枚)')
+                            : 'ダウンロード',
                       ),
                       style: FilledButton.styleFrom(
                         visualDensity: VisualDensity.compact,

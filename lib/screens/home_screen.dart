@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
@@ -143,9 +144,10 @@ class _HomeScreenState extends State<HomeScreen> {
       _pendingFocusResetScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _pendingFocusResetScheduled = false;
-        if (mounted && _isWorkspaceFocusMode) {
-          setState(() => _isWorkspaceFocusMode = false);
-        }
+        if (!mounted || !_isWorkspaceFocusMode) return;
+        final currentWidth = MediaQuery.sizeOf(context).width;
+        if (currentWidth < WorkspaceScreen.compactWidthBreakpoint) return;
+        setState(() => _isWorkspaceFocusMode = false);
       });
     }
     final isInWorkspaceFocus =
@@ -239,17 +241,59 @@ class _HomeScreenState extends State<HomeScreen> {
             destinations: destinations,
           );
 
-    return PopScope(
-      canPop: !isInWorkspaceFocus,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (_exitWorkspaceFocusCallback != null) {
-          _exitWorkspaceFocusCallback!();
-        } else if (_isWorkspaceFocusMode) {
-          setState(() => _isWorkspaceFocusMode = false);
-        }
-      },
-      child: Scaffold(
+    final ctrl = widget.controller;
+    return ListenableBuilder(
+      listenable: ctrl,
+      builder: (context, _) {
+        final isRunningWork = ctrl.isInteractionBusy;
+        return PopScope(
+          canPop: !isInWorkspaceFocus && !isRunningWork,
+          onPopInvokedWithResult: (didPop, _) async {
+            if (didPop) return;
+            if (isInWorkspaceFocus) {
+              if (_exitWorkspaceFocusCallback != null) {
+                _exitWorkspaceFocusCallback!();
+              } else if (_isWorkspaceFocusMode) {
+                setState(() => _isWorkspaceFocusMode = false);
+              }
+              return;
+            }
+            if (!ctrl.isInteractionBusy) {
+              final nav = Navigator.of(context);
+              if (nav.canPop()) {
+                nav.pop();
+              }
+              return;
+            }
+            final leave = await showDialog<bool>(
+              context: context,
+              builder: (dialogContext) => AlertDialog(
+                title: const Text('生成・送信処理が実行中です'),
+                content: const Text(
+                  '現在、画像生成または一斉送信が進行中です。アプリを終了すると進行中の処理が中断され、有料 API の課金が途中で発生する可能性があります。終了しますか？',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(dialogContext).pop(false),
+                    child: const Text('キャンセル'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.of(dialogContext).pop(true),
+                    child: const Text('終了する'),
+                  ),
+                ],
+              ),
+            );
+            if (leave == true && context.mounted) {
+              final nav = Navigator.of(context);
+              if (nav.canPop()) {
+                nav.pop();
+              } else {
+                await SystemNavigator.pop();
+              }
+            }
+          },
+          child: Scaffold(
       appBar: isCompactWorkspace
           ? null
           : AppBar(
@@ -356,6 +400,8 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       bottomNavigationBar: bottomNavigationBar,
       ),
+        );
+      },
     );
   }
 }

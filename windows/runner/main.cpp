@@ -1,14 +1,17 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <shlobj.h>
 #include <windows.h>
+
+#include <string>
 
 #include "flutter_window.h"
 #include "utils.h"
 
 namespace {
 
-void FocusExistingInstance() {
-  for (int attempt = 0; attempt < 10; ++attempt) {
+bool FocusExistingInstance() {
+  for (int attempt = 0; attempt < 30; ++attempt) {
     HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW",
                                   L"ai_studio_multiple_creator");
     if (existing != nullptr) {
@@ -20,12 +23,64 @@ void FocusExistingInstance() {
       if (::IsWindowVisible(existing)) {
         ::SetForegroundWindow(existing);
       }
-      return;
+      return true;
     }
-    if (attempt < 9) {
+    if (attempt < 29) {
       ::Sleep(100);
     }
   }
+  return false;
+}
+
+bool EnsureDirectoryPath(const std::wstring& path) {
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES) {
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  }
+  if (::CreateDirectoryW(path.c_str(), nullptr)) {
+    return true;
+  }
+  return ::GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+// Acquire an exclusive lock file under %APPDATA% (matching path_provider's
+// application support directory and shared across Terminal Services sessions).
+// Returns INVALID_HANDLE_VALUE on failure; *already_running is true when
+// another instance holds the lock.
+HANDLE AcquireInstanceLock(bool* already_running) {
+  *already_running = false;
+  PWSTR app_data_raw = nullptr;
+  const HRESULT hr = ::SHGetKnownFolderPath(
+      FOLDERID_RoamingAppData, KF_FLAG_CREATE, nullptr, &app_data_raw);
+  if (SUCCEEDED(hr) && app_data_raw != nullptr) {
+    std::wstring dir = app_data_raw;
+    ::CoTaskMemFree(app_data_raw);
+    dir += L"\\com.topitech";
+    const bool company_ok = EnsureDirectoryPath(dir);
+    dir += L"\\ai_studio_multiple_creator";
+    const bool product_ok = company_ok && EnsureDirectoryPath(dir);
+    if (product_ok) {
+      const std::wstring lock_path = dir + L"\\instance.lock";
+      HANDLE lock_file = ::CreateFileW(
+          lock_path.c_str(),
+          GENERIC_READ | GENERIC_WRITE,
+          0,  // Exclusive access across all sessions for this user.
+          nullptr,
+          OPEN_ALWAYS,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr);
+      if (lock_file != INVALID_HANDLE_VALUE) {
+        return lock_file;
+      }
+      if (::GetLastError() == ERROR_SHARING_VIOLATION) {
+        *already_running = true;
+      }
+      return INVALID_HANDLE_VALUE;
+    }
+  } else if (app_data_raw != nullptr) {
+    ::CoTaskMemFree(app_data_raw);
+  }
+  return INVALID_HANDLE_VALUE;
 }
 
 }  // namespace
@@ -33,20 +88,16 @@ void FocusExistingInstance() {
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   // WebView2 user-data folders and the SQLite library cannot safely be shared
-  // by multiple app processes. Keep a single instance and focus the existing
-  // window when the user launches the app again.
-  ::SetLastError(ERROR_SUCCESS);
-  HANDLE single_instance_mutex = ::CreateMutexW(
-      nullptr, TRUE, L"Local\\ai_studio_multiple_creator_instance");
-  const DWORD mutex_error = ::GetLastError();
-  if (single_instance_mutex == nullptr && mutex_error == ERROR_ACCESS_DENIED) {
-    FocusExistingInstance();
+  // by multiple app processes. Keep a single instance across sessions and focus
+  // the existing window when the user launches the app again.
+  bool already_running = false;
+  HANDLE instance_lock = AcquireInstanceLock(&already_running);
+  if (instance_lock == INVALID_HANDLE_VALUE) {
+    if (already_running) {
+      FocusExistingInstance();
+      return EXIT_SUCCESS;
+    }
     return EXIT_FAILURE;
-  }
-  if (single_instance_mutex != nullptr && mutex_error == ERROR_ALREADY_EXISTS) {
-    FocusExistingInstance();
-    ::CloseHandle(single_instance_mutex);
-    return EXIT_SUCCESS;
   }
 
   // Attach to console when present (e.g., 'flutter run') or create a
@@ -91,9 +142,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (SUCCEEDED(com_hr)) {
     ::CoUninitialize();
   }
-  if (single_instance_mutex != nullptr) {
-    ::ReleaseMutex(single_instance_mutex);
-    ::CloseHandle(single_instance_mutex);
+  if (instance_lock != INVALID_HANDLE_VALUE) {
+    ::CloseHandle(instance_lock);
   }
   return exit_code;
 }

@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../utils/text_utils.dart';
+
 /// API モードで目標枚数を達成するまで並列生成を自動で繰り返すコントローラ。
 /// 途中停止と概算コスト上限ガードを備える。
 class ApiBatchController extends ChangeNotifier {
@@ -18,18 +20,14 @@ class ApiBatchController extends ChangeNotifier {
   ];
 
   static const int _maxErrorNoticeLength = 240;
-  static final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]+');
-  static final RegExp _multiSpacePattern = RegExp(r' {2,}');
 
   static String _sanitizeErrorNotice(Object error) {
-    final flattened = error
-        .toString()
-        .replaceAll(_controlCharsPattern, ' ')
-        .replaceAll(_multiSpacePattern, ' ')
-        .trim();
-    if (flattened.isEmpty) return '不明なエラー';
-    if (flattened.length <= _maxErrorNoticeLength) return flattened;
-    return '${flattened.substring(0, _maxErrorNoticeLength)}...';
+    final sanitized = sanitizeErrorForUi(
+      error,
+      maxLength: _maxErrorNoticeLength,
+      ellipsis: '...',
+    );
+    return sanitized.isEmpty ? '不明なエラー' : sanitized;
   }
 
   bool _isRunning = false;
@@ -194,14 +192,14 @@ class ApiBatchController extends ChangeNotifier {
       }
     }
 
-    setGlobalNotice(
-      'API 連続生成を開始しました（目標 $_targetCount 枚）。',
-      notify: false,
-    );
-    _safeNotifyListeners();
-
     var stopReason = '';
     try {
+      setGlobalNotice(
+        'API 連続生成を開始しました（目標 $_targetCount 枚）。',
+        notify: false,
+      );
+      _safeNotifyListeners();
+
       while (!_isDisposed && !_stopRequested && _generatedCount < _targetCount) {
         if (prepareRound != null) {
           await prepareRound();
@@ -213,29 +211,33 @@ class ApiBatchController extends ChangeNotifier {
           break;
         }
         final remaining = _targetCount - _generatedCount;
-        var roundTargets = targets.length > remaining
-            ? targets.take(remaining).toList()
-            : List<int>.of(targets);
+        var roundTargets = List<int>.of(targets);
 
         final budget = _maxCostUsd;
         if (budget != null) {
-          if (hasUnknownModelCost?.call(roundTargets) ?? false) {
+          final checkTargets = roundTargets.length > remaining
+              ? roundTargets.take(remaining).toList()
+              : roundTargets;
+          if (hasUnknownModelCost?.call(checkTargets) ?? false) {
             stopReason =
                 'カスタムモデルは概算単価が不明なためコスト上限ガードを適用できません（上限なしを選択するかプリセットモデルを使用してください）。';
             break;
           }
-          final nextRoundCost = estimateRoundCostUsd(roundTargets);
+          final nextRoundCost = estimateRoundCostUsd(checkTargets);
           if (!nextRoundCost.isFinite || nextRoundCost < 0) {
             stopReason = '推定コストの計算値が不正なため安全のため停止しました。';
             break;
           }
           final remainingBudget = budget - _spentUsd;
           if (nextRoundCost > remainingBudget + 1e-9) {
+            // Fit budget across all selected targets before capping by `remaining`
+            // so a cheaper pane later in the list can still run when budget is tight.
             final fitted = <int>[];
             var runningCost = 0.0;
             var cheapestOneCost = double.infinity;
             var abortInvalidCost = false;
             for (final pane in roundTargets) {
+              if (fitted.length >= remaining) break;
               final oneCost = estimateRoundCostUsd([pane]);
               if (!oneCost.isFinite || oneCost < 0) {
                 stopReason = '推定コストの計算値が不正なため安全のため停止しました。';
@@ -244,6 +246,9 @@ class ApiBatchController extends ChangeNotifier {
               }
               if (oneCost < cheapestOneCost) {
                 cheapestOneCost = oneCost;
+              }
+              if (hasUnknownModelCost?.call([pane]) ?? false) {
+                continue;
               }
               if (runningCost + oneCost <= remainingBudget + 1e-9) {
                 fitted.add(pane);
@@ -265,7 +270,11 @@ class ApiBatchController extends ChangeNotifier {
               break;
             }
             roundTargets = fitted;
+          } else {
+            roundTargets = checkTargets;
           }
+        } else if (roundTargets.length > remaining) {
+          roundTargets = roundTargets.take(remaining).toList();
         }
 
         _round++;
@@ -292,7 +301,9 @@ class ApiBatchController extends ChangeNotifier {
         _safeNotifyListeners();
 
         if (res.cancelled || _stopRequested) {
-          stopReason = 'ユーザー操作により停止しました。';
+          stopReason = invalidCost
+              ? 'ユーザー操作により停止しました（注意: 確定コストの計算値が不正なため累計コストには加算していません）。'
+              : 'ユーザー操作により停止しました。';
           break;
         }
         if (invalidCost) {

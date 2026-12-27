@@ -91,6 +91,7 @@ class LibraryRepository {
     @visibleForTesting this.databaseFactoryOverride,
   });
 
+  static const int _safInlineMetadataThresholdBytes = 512 * 1024;
   static const MethodChannel _safExportChannel = MethodChannel(
     'com.topitech.ai_studio_multiple_creator/saf_export',
   );
@@ -336,16 +337,18 @@ class LibraryRepository {
         _windowsReservedDeviceName.hasMatch(stem)) {
       throw ArgumentError.value(sessionId, 'sessionId', 'Invalid session id');
     }
-    final rootCanonical = _normalizePathForCompare(rootDir.absolute.path);
-    final candidate = _normalizePathForCompare(p.join(rootCanonical, trimmed));
-    if (!p.isWithin(rootCanonical, candidate)) {
+    final rootCanonical = _stripWindowsExtendedPrefix(rootDir.absolute.path);
+    final rootCompare = _normalizePathForCompare(rootCanonical);
+    final candidateDisplay = p.normalize(p.join(rootCanonical, trimmed));
+    final candidateCompare = _normalizePathForCompare(candidateDisplay);
+    if (!p.isWithin(rootCompare, candidateCompare)) {
       throw ArgumentError.value(
         sessionId,
         'sessionId',
         'Session directory escapes storage root',
       );
     }
-    return Directory(candidate);
+    return Directory(candidateDisplay);
   }
 
   Future<Directory> _resolveVerifiedSessionDir(
@@ -743,7 +746,7 @@ class LibraryRepository {
     return imagesBySession;
   }
 
-  Future<void> updateImageReview({
+  Future<int> updateImageReview({
     required String imageId,
     ReviewStatus? status,
     bool? isFavorite,
@@ -754,9 +757,9 @@ class LibraryRepository {
     if (status != null) updates['status'] = status.name;
     if (isFavorite != null) updates['is_favorite'] = isFavorite ? 1 : 0;
     if (note != null) updates['note'] = note;
-    if (updates.isEmpty) return;
+    if (updates.isEmpty) return 0;
 
-    await db.update(
+    return db.update(
       'images',
       updates,
       where: 'id = ?',
@@ -772,17 +775,17 @@ class LibraryRepository {
     await _deleteDirectoryWithRetry(sessionDir);
   }
 
-  Future<void> _deleteFileWithRetry(File file) async {
-    const retryDelaysMs = [50, 100];
+  Future<bool> _deleteFileWithRetry(File file) async {
+    const retryDelaysMs = [50, 100, 250];
     for (var attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
       final type = await FileSystemEntity.type(file.path, followLinks: false);
-      if (type == FileSystemEntityType.notFound) return;
+      if (type == FileSystemEntityType.notFound) return false;
       if (type != FileSystemEntityType.file) {
         throw FileSystemException('Refusing to delete non-regular file');
       }
       try {
         await file.delete();
-        return;
+        return true;
       } on FileSystemException {
         if (attempt >= retryDelaysMs.length) rethrow;
         await Future<void>.delayed(
@@ -790,12 +793,17 @@ class LibraryRepository {
         );
       }
     }
+    return false;
   }
 
   Future<void> _deleteDirectoryWithRetry(Directory dir) async {
-    const retryDelaysMs = [50, 100];
+    const retryDelaysMs = [50, 100, 250];
     for (var attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
-      if (!await dir.exists()) return;
+      final type = await FileSystemEntity.type(dir.path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) return;
+      if (type != FileSystemEntityType.directory) {
+        throw FileSystemException('Refusing to delete non-directory path');
+      }
       try {
         await dir.delete(recursive: true);
         return;
@@ -1012,41 +1020,74 @@ class LibraryRepository {
           installedNew.add(item.destFile);
         }
       }
-    } catch (_) {
+    } catch (error) {
+      final rollbackFailures = <String>[];
       for (final file in installedNew) {
         try {
-          if (await file.exists()) {
-            await file.delete();
-          }
-        } catch (_) {}
+          await _deleteFileWithRetry(file);
+        } catch (e) {
+          debugPrint(
+            'LibraryRepository: rollback delete failed (${e.runtimeType})',
+          );
+        }
       }
       for (final backup in backups.reversed) {
         try {
-          if (await backup.destFile.exists()) {
-            await backup.destFile.delete();
-          }
-        } catch (_) {}
-        try {
-          if (await backup.backupFile.exists()) {
+          await _deleteFileWithRetry(backup.destFile);
+        } catch (e) {
+          debugPrint(
+            'LibraryRepository: rollback dest delete failed (${e.runtimeType})',
+          );
+        }
+        var restored = false;
+        const retryDelaysMs = [50, 100, 250];
+        for (var attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+          try {
+            final backupType = await FileSystemEntity.type(
+              backup.backupFile.path,
+              followLinks: false,
+            );
+            if (backupType != FileSystemEntityType.file) {
+              restored = backupType == FileSystemEntityType.notFound;
+              break;
+            }
             await backup.backupFile.rename(backup.destFile.path);
+            restored = true;
+            break;
+          } catch (e) {
+            if (attempt >= retryDelaysMs.length) {
+              debugPrint(
+                'LibraryRepository: failed to restore export backup '
+                '(${e.runtimeType})',
+              );
+              break;
+            }
+            await Future<void>.delayed(
+              Duration(milliseconds: retryDelaysMs[attempt]),
+            );
           }
-        } catch (_) {}
+        }
+        if (!restored) {
+          rollbackFailures.add(p.basename(backup.backupFile.path));
+        }
       }
       for (final tempFile in pendingTempFiles) {
         try {
-          if (await tempFile.exists()) {
-            await tempFile.delete();
-          }
+          await _deleteFileWithRetry(tempFile);
         } catch (_) {}
+      }
+      if (rollbackFailures.isNotEmpty) {
+        throw StateError(
+          'エクスポートに失敗し、一部バックアップの復元に失敗しました '
+          '(${error.runtimeType}): ${rollbackFailures.join(', ')}',
+        );
       }
       rethrow;
     }
 
     for (final backup in backups) {
       try {
-        if (await backup.backupFile.exists()) {
-          await backup.backupFile.delete();
-        }
+        await _deleteFileWithRetry(backup.backupFile);
       } catch (e) {
         debugPrint(
           'LibraryRepository: failed to remove export backup (${e.runtimeType})',
@@ -1102,12 +1143,22 @@ class LibraryRepository {
       }
 
       if (plan.metadataJsonBytes != null) {
-        final createdUri = await _writeSafFileViaPlatformChannel(
-          treeUri: treeUri,
-          fileName: plan.metadataFileName,
-          mimeType: 'application/json',
-          bytes: plan.metadataJsonBytes!,
-        );
+        final metaBytes = plan.metadataJsonBytes!;
+        String? createdUri;
+        if (metaBytes.length > _safInlineMetadataThresholdBytes) {
+          createdUri = await _writeSafLargeMetadataViaTempFile(
+            treeUri: treeUri,
+            fileName: plan.metadataFileName,
+            bytes: metaBytes,
+          );
+        } else {
+          createdUri = await _writeSafFileViaPlatformChannel(
+            treeUri: treeUri,
+            fileName: plan.metadataFileName,
+            mimeType: 'application/json',
+            bytes: metaBytes,
+          );
+        }
         if (createdUri != null && createdUri.isNotEmpty) {
           createdDocUris.add(createdUri);
         }
@@ -1115,7 +1166,12 @@ class LibraryRepository {
     } catch (_) {
       for (final docUri in createdDocUris.reversed) {
         try {
-          await _deleteSafDocumentViaPlatformChannel(docUri);
+          final deleted = await _deleteSafDocumentViaPlatformChannel(docUri);
+          if (!deleted) {
+            debugPrint(
+              'LibraryRepository: SAF document rollback returned false',
+            );
+          }
         } on TimeoutException {
           debugPrint('LibraryRepository: timed out rolling back SAF document');
         } catch (e) {
@@ -1192,17 +1248,19 @@ class LibraryRepository {
   }
 
   static String _stripWindowsExtendedPrefix(String rawPath) {
-    if (rawPath.startsWith(r'\\?\UNC\')) {
-      return r'\\' + rawPath.substring(r'\\?\UNC\'.length);
+    if (rawPath.length >= 8 &&
+        rawPath.substring(0, 8).toLowerCase() == r'\\?\unc\') {
+      return r'\\' + rawPath.substring(8);
     }
     if (rawPath.startsWith(r'\\?\')) {
-      return rawPath.substring(r'\\?\'.length);
+      return rawPath.substring(4);
     }
-    if (rawPath.startsWith('//?/UNC/')) {
-      return '//${rawPath.substring('//?/UNC/'.length)}';
+    if (rawPath.length >= 8 &&
+        rawPath.substring(0, 8).toLowerCase() == '//?/unc/') {
+      return '//${rawPath.substring(8)}';
     }
     if (rawPath.startsWith('//?/')) {
-      return rawPath.substring('//?/'.length);
+      return rawPath.substring(4);
     }
     return rawPath;
   }
@@ -1330,7 +1388,11 @@ class LibraryRepository {
     int totalImageCount,
     int rejectedImageCount,
     bool hasUnresolvedDbPaths,
-  })> _queryDbImagePathStatus(Database db, String? resolvedRoot) async {
+  })> _queryDbImagePathStatus(
+    Database db,
+    String? resolvedRoot, {
+    Map<String, String?>? canonicalCache,
+  }) async {
     final imageRows = await db.query(
       'images',
       columns: ['id', 'file_path', 'status'],
@@ -1345,10 +1407,18 @@ class LibraryRepository {
         rejectedImageCount++;
       }
       if (path != null && path.isNotEmpty) {
-        final key = (resolvedRoot != null
-                ? await _canonicalRelativeKeyOrNull(path, resolvedRoot)
-                : null) ??
-            await _resolveCanonicalPathOrNull(path);
+        final String? key;
+        if (canonicalCache != null && canonicalCache.containsKey(path)) {
+          key = canonicalCache[path];
+        } else {
+          key = (resolvedRoot != null
+                  ? await _canonicalRelativeKeyOrNull(path, resolvedRoot)
+                  : null) ??
+              await _resolveCanonicalPathOrNull(path);
+          if (canonicalCache != null) {
+            canonicalCache[path] = key;
+          }
+        }
         if (key == null) {
           hasUnresolvedDbPaths = true;
           debugPrint(
@@ -1369,18 +1439,27 @@ class LibraryRepository {
 
   Future<({Set<String> paths, bool hasUnresolvedDbPaths})> _queryDbImagePaths(
     Database db,
-    String? resolvedRoot,
-  ) async {
+    String? resolvedRoot, {
+    Map<String, String?>? canonicalCache,
+  }) async {
     final imageRows = await db.query('images', columns: ['file_path']);
     final paths = <String>{};
     var hasUnresolvedDbPaths = false;
     for (final row in imageRows) {
       final path = ModelParseUtils.tryString(row['file_path']);
       if (path == null || path.isEmpty) continue;
-      final key = (resolvedRoot != null
-              ? await _canonicalRelativeKeyOrNull(path, resolvedRoot)
-              : null) ??
-          await _resolveCanonicalPathOrNull(path);
+      final String? key;
+      if (canonicalCache != null && canonicalCache.containsKey(path)) {
+        key = canonicalCache[path];
+      } else {
+        key = (resolvedRoot != null
+                ? await _canonicalRelativeKeyOrNull(path, resolvedRoot)
+                : null) ??
+            await _resolveCanonicalPathOrNull(path);
+        if (canonicalCache != null) {
+          canonicalCache[path] = key;
+        }
+      }
       if (key == null) {
         hasUnresolvedDbPaths = true;
         debugPrint(
@@ -1437,8 +1516,13 @@ class LibraryRepository {
         ? 0
         : (ModelParseUtils.tryFiniteInt(sessionCountRow.first['cnt']) ?? 0);
 
+    final canonicalCache = <String, String?>{};
     var observedSaveSeq = _completedSaveSeq;
-    var imageSnapshot = await _queryDbImagePathStatus(db, resolvedRoot);
+    var imageSnapshot = await _queryDbImagePathStatus(
+      db,
+      resolvedRoot,
+      canonicalCache: canonicalCache,
+    );
 
     var totalBytes = 0;
     var rejectedBytes = 0;
@@ -1471,7 +1555,11 @@ class LibraryRepository {
             )) {
           if (_completedSaveSeq != observedSaveSeq) {
             observedSaveSeq = _completedSaveSeq;
-            imageSnapshot = await _queryDbImagePathStatus(db, resolvedRoot);
+            imageSnapshot = await _queryDbImagePathStatus(
+              db,
+              resolvedRoot,
+              canonicalCache: canonicalCache,
+            );
             status = imageSnapshot.pathStatus[key];
           }
         }
@@ -1659,8 +1747,12 @@ class LibraryRepository {
           final file = File(filePath);
           try {
             final size = await file.length();
-            await _deleteFileWithRetry(file);
-            freedBytes += size;
+            final deleted = await _deleteFileWithRetry(file);
+            if (deleted) {
+              freedBytes += size;
+            }
+          } on PathNotFoundException {
+            // Already deleted concurrently.
           } catch (e) {
             failedDeleteCount++;
             debugPrint(
@@ -1742,8 +1834,13 @@ class LibraryRepository {
       return (deletedFiles: 0, deletedDirectories: 0, freedBytes: 0);
     }
 
+    final canonicalCache = <String, String?>{};
     var observedSaveSeq = _completedSaveSeq;
-    var validPathsResult = await _queryDbImagePaths(db, resolvedRoot);
+    var validPathsResult = await _queryDbImagePaths(
+      db,
+      resolvedRoot,
+      canonicalCache: canonicalCache,
+    );
     if (validPathsResult.hasUnresolvedDbPaths) {
       debugPrint(
         'LibraryRepository: skipped cleanupOrphanFiles due to '
@@ -1780,7 +1877,11 @@ class LibraryRepository {
       if (!validPathsResult.paths.contains(key)) {
         if (_completedSaveSeq != observedSaveSeq) {
           observedSaveSeq = _completedSaveSeq;
-          validPathsResult = await _queryDbImagePaths(db, resolvedRoot);
+          validPathsResult = await _queryDbImagePaths(
+            db,
+            resolvedRoot,
+            canonicalCache: canonicalCache,
+          );
           if (validPathsResult.hasUnresolvedDbPaths) {
             debugPrint(
               'LibraryRepository: aborted cleanupOrphanFiles due to '
@@ -1800,9 +1901,13 @@ class LibraryRepository {
         }
         try {
           final size = await entity.length();
-          await _deleteFileWithRetry(entity);
-          deletedFiles++;
-          freedBytes += size;
+          final deleted = await _deleteFileWithRetry(entity);
+          if (deleted) {
+            deletedFiles++;
+            freedBytes += size;
+          }
+        } on PathNotFoundException {
+          // Already deleted concurrently.
         } catch (e) {
           failedFileDeletes++;
           debugPrint(
@@ -1988,40 +2093,103 @@ class LibraryRepository {
     return _writePlanToSaf(plan, treeUri, safWriter: safWriter);
   }
 
-  static Future<String?> _writeSafFileViaPlatformChannel({
+  Future<String?> _writeSafLargeMetadataViaTempFile({
+    required Uri treeUri,
+    required String fileName,
+    required Uint8List bytes,
+  }) async {
+    final rootDir = await _getImagesRootDir();
+    final tempName = '.aistudio_saf_meta_${_uuid.v4()}.json';
+    final tempFile = File(p.join(rootDir.path, tempName));
+    final resolvedRoot = await _resolveCanonicalPathOrNull(rootDir.path);
+    final canonicalKey = (resolvedRoot != null
+            ? await _canonicalRelativeKeyOrNull(tempFile.path, resolvedRoot)
+            : null) ??
+        _canonicalPathKey(tempFile.path);
+    _inFlightSavePaths.add(canonicalKey);
+    try {
+      await tempFile.writeAsBytes(bytes, flush: true);
+      return await _writeSafSourceFileViaPlatformChannel(
+        treeUri: treeUri,
+        fileName: fileName,
+        mimeType: 'application/json',
+        sourceFilePath: tempFile.path,
+      );
+    } finally {
+      try {
+        await _deleteFileWithRetry(tempFile);
+      } catch (e) {
+        debugPrint(
+          'LibraryRepository: failed to remove SAF metadata temp file '
+          '(${e.runtimeType})',
+        );
+      }
+      _inFlightSavePaths.remove(canonicalKey);
+    }
+  }
+
+  static void _cancelSafWriteBestEffort(String requestId) {
+    unawaited(
+      _safExportChannel
+          .invokeMethod<bool>('cancelWrite', {'requestId': requestId})
+          .timeout(const Duration(seconds: 5))
+          .then((_) {}, onError: (_) {}),
+    );
+  }
+
+  Future<String?> _writeSafFileViaPlatformChannel({
     required Uri treeUri,
     required String fileName,
     required String mimeType,
     required Uint8List bytes,
-  }) {
-    return _safExportChannel.invokeMethod<String>('writeDocumentToTree', {
-      'treeUri': treeUri.toString(),
-      'fileName': fileName,
-      'mimeType': mimeType,
-      'bytes': bytes,
-    }).timeout(const Duration(seconds: 30));
+  }) async {
+    final requestId = _uuid.v4();
+    try {
+      return await _safExportChannel.invokeMethod<String>(
+        'writeDocumentToTree',
+        {
+          'requestId': requestId,
+          'treeUri': treeUri.toString(),
+          'fileName': fileName,
+          'mimeType': mimeType,
+          'bytes': bytes,
+        },
+      ).timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      _cancelSafWriteBestEffort(requestId);
+      rethrow;
+    }
   }
 
-  static Future<String?> _writeSafSourceFileViaPlatformChannel({
+  Future<String?> _writeSafSourceFileViaPlatformChannel({
     required Uri treeUri,
     required String fileName,
     required String mimeType,
     required String sourceFilePath,
-  }) {
-    return _safExportChannel.invokeMethod<String>('writeFileToTree', {
-      'treeUri': treeUri.toString(),
-      'fileName': fileName,
-      'mimeType': mimeType,
-      'sourceFilePath': sourceFilePath,
-    }).timeout(const Duration(seconds: 60));
+  }) async {
+    final requestId = _uuid.v4();
+    try {
+      return await _safExportChannel.invokeMethod<String>('writeFileToTree', {
+        'requestId': requestId,
+        'treeUri': treeUri.toString(),
+        'fileName': fileName,
+        'mimeType': mimeType,
+        'sourceFilePath': sourceFilePath,
+      }).timeout(const Duration(seconds: 60));
+    } on TimeoutException {
+      _cancelSafWriteBestEffort(requestId);
+      rethrow;
+    }
   }
 
-  static Future<void> _deleteSafDocumentViaPlatformChannel(
+  static Future<bool> _deleteSafDocumentViaPlatformChannel(
     String documentUri,
   ) async {
-    await _safExportChannel.invokeMethod<bool>('deleteDocument', {
-      'documentUri': documentUri,
-    }).timeout(const Duration(seconds: 15));
+    final deleted = await _safExportChannel.invokeMethod<bool>(
+      'deleteDocument',
+      {'documentUri': documentUri},
+    ).timeout(const Duration(seconds: 15));
+    return deleted ?? false;
   }
 
   static const int defaultMaxPromptHistory = 50;

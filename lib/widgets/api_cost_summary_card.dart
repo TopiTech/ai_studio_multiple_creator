@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
+import '../utils/text_utils.dart';
 import 'ui_helpers.dart';
 
 /// Displays today / this month / total estimated Gemini API usage cost
@@ -22,6 +23,7 @@ class ApiCostSummaryCard extends StatefulWidget {
 class _ApiCostSummaryCardState extends State<ApiCostSummaryCard> {
   ApiCostSummary? _summary;
   bool _isLoading = false;
+  bool _isConfirming = false;
   bool _isClearing = false;
   String? _error;
   int _loadSeq = 0;
@@ -48,6 +50,7 @@ class _ApiCostSummaryCardState extends State<ApiCostSummaryCard> {
       _summary = null;
       _error = null;
       _isLoading = false;
+      _isConfirming = false;
       _isClearing = false;
     }
     if ((controllerChanged || autoLoadEnabled) &&
@@ -76,7 +79,7 @@ class _ApiCostSummaryCardState extends State<ApiCostSummaryCard> {
       }
     } catch (e) {
       if (mounted && seq == _loadSeq) {
-        setState(() => _error = '集計エラー: $e');
+        setState(() => _error = '集計エラー: ${sanitizeErrorForUi(e)}');
       }
     } finally {
       if (mounted && seq == _loadSeq) {
@@ -89,29 +92,40 @@ class _ApiCostSummaryCardState extends State<ApiCostSummaryCard> {
 
   Future<void> _confirmClearLogs() async {
     final summary = _summary;
-    if (summary == null || summary.totalImages == 0 || _isClearing) return;
+    if (summary == null ||
+        (summary.totalImages == 0 && summary.totalUsd <= 0) ||
+        _isConfirming ||
+        _isClearing) {
+      return;
+    }
     final clearingController = widget.controller;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('API コスト履歴をリセット'),
-        content: Text(
-          '累計 ${summary.totalImages} 枚（概算 ${_formatUsd(summary.totalUsd)}）の'
-          'コストログをすべて削除しますか？\n'
-          '※生成済み画像やセッション履歴自体は削除されません。',
+    _isConfirming = true;
+    final bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('API コスト履歴をリセット'),
+          content: Text(
+            '累計 ${summary.totalImages} 枚（概算 ${_formatUsd(summary.totalUsd)}）の'
+            'コストログをすべて削除しますか？\n'
+            '※生成済み画像やセッション履歴自体は削除されません。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('リセット'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('キャンセル'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('リセット'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      _isConfirming = false;
+    }
     if (confirmed != true ||
         !mounted ||
         !identical(widget.controller, clearingController) ||
@@ -133,9 +147,9 @@ class _ApiCostSummaryCardState extends State<ApiCostSummaryCard> {
       if (!mounted || !identical(widget.controller, clearingController)) {
         return;
       }
-      ScaffoldMessenger.maybeOf(
-        context,
-      )?.showSnackBar(SnackBar(content: Text('コストログの削除に失敗しました: $e')));
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('コストログの削除に失敗しました: ${sanitizeErrorForUi(e)}')),
+      );
     } finally {
       if (mounted && identical(widget.controller, clearingController)) {
         setState(() => _isClearing = false);
@@ -230,7 +244,9 @@ class _ApiCostSummaryCardState extends State<ApiCostSummaryCard> {
               OutlinedButton.icon(
                 key: const ValueKey('api_cost_clear_button'),
                 onPressed:
-                    (_isClearing || _isLoading || summary.totalImages == 0)
+                    (_isClearing ||
+                        _isLoading ||
+                        (summary.totalImages == 0 && summary.totalUsd <= 0))
                     ? null
                     : _confirmClearLogs,
                 icon: const Icon(Icons.delete_outline, size: 18),

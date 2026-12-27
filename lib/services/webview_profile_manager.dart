@@ -34,12 +34,22 @@ class WebViewProfileManager {
   ) {
     if (initialEnvironments != null) {
       for (final entry in initialEnvironments.entries) {
-        _environments[entry.key.clamp(0, maxAccounts - 1)] = entry.value;
+        if (entry.key < 0 || entry.key >= maxAccounts) {
+          throw RangeError.range(
+            entry.key,
+            0,
+            maxAccounts - 1,
+            'initialEnvironments',
+          );
+        }
+        _environments[entry.key] = entry.value;
       }
     }
   }
 
   static const int maxAccounts = 4;
+  static const Duration _envInitTimeout = Duration(seconds: 20);
+  static const Duration _clearCookiesTimeout = Duration(seconds: 15);
 
   final bool? _supportsMultiAccountOverride;
   final Future<WebViewEnvironment?> Function(int accountIndex)?
@@ -144,7 +154,9 @@ class WebViewProfileManager {
       return null;
     }
     try {
-      final version = await WebViewEnvironment.getAvailableVersion();
+      final version = await WebViewEnvironment.getAvailableVersion().timeout(
+        _envInitTimeout,
+      );
       if (_isDisposed) return null;
       if (version == null) {
         _setInitError(
@@ -153,7 +165,9 @@ class WebViewProfileManager {
         );
         return null;
       }
-      final supportDir = await getApplicationSupportDirectory();
+      final supportDir = await getApplicationSupportDirectory().timeout(
+        _envInitTimeout,
+      );
       if (_isDisposed) return null;
       final userDataDir = p.join(
         supportDir.path,
@@ -172,13 +186,31 @@ class WebViewProfileManager {
       }
       await Directory(userDataDir).create(recursive: true);
       if (_isDisposed) return null;
-      return await WebViewEnvironment.create(
+      final createFuture = WebViewEnvironment.create(
         settings: WebViewEnvironmentSettings(
           userDataFolder: userDataDir,
           additionalBrowserArguments:
               '--disable-background-timer-throttling --disable-features=Translate',
         ),
       );
+      try {
+        return await createFuture.timeout(_envInitTimeout);
+      } on TimeoutException {
+        // Dispose any late-created environment so it does not leak handles.
+        unawaited(
+          createFuture.then(
+            (lateEnv) async {
+              if (_disposedEnvs.add(lateEnv)) {
+                try {
+                  await lateEnv.dispose();
+                } catch (_) {}
+              }
+            },
+            onError: (_) {},
+          ),
+        );
+        rethrow;
+      }
     } catch (e) {
       if (!_isDisposed) {
         _setInitError(accountIndex, e.toString());
@@ -189,7 +221,13 @@ class WebViewProfileManager {
 
   Future<bool> clearAccountCookies(int accountIndex) async {
     if (_isDisposed) return false;
-    final normalized = accountIndex.clamp(0, maxAccounts - 1);
+    RangeError.checkValueInInterval(
+      accountIndex,
+      0,
+      maxAccounts - 1,
+      'accountIndex',
+    );
+    final normalized = accountIndex;
     var env = _environments[normalized];
     if (supportsMultiAccount && env == null) {
       env = await ensureEnvironment(normalized);
@@ -205,7 +243,7 @@ class WebViewProfileManager {
       final manager = (supportsMultiAccount && env != null)
           ? CookieManager.instance(webViewEnvironment: env)
           : CookieManager.instance();
-      return await manager.deleteAllCookies();
+      return await manager.deleteAllCookies().timeout(_clearCookiesTimeout);
     } catch (e) {
       debugPrint(
         'WebViewProfileManager.clearAccountCookies($normalized) failed: ${e.runtimeType}',

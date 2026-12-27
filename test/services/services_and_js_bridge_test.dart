@@ -1592,8 +1592,8 @@ void main() {
         thinkingLevel: 'high',
         aspectRatio: '1:1',
       );
-      expect(runSettings, contains('const task = (window.__aiStudioRunSettingsQueue || Promise.resolve())'));
-      expect(runSettings, contains('window.__aiStudioRunSettingsQueue = task;'));
+      expect(runSettings, contains('function __aiStudioEnqueuePaneAction(fn)'));
+      expect(runSettings, contains('const task = __aiStudioEnqueuePaneAction(runOnce);'));
       expect(runSettings, contains('return await task;'));
       expect(
         runSettings,
@@ -2156,7 +2156,7 @@ void main() {
 
       for (final script in [broadcast, observer, runSettings, statusCheck]) {
         expect(script, contains('function __aiStudioIsViewportHidden()'));
-        expect(script, contains('function isVisible(el)'));
+        expect(script, contains('function isVisible(el, visCache)'));
       }
 
       expect(observer, contains('const readyItems = [];'));
@@ -2256,7 +2256,7 @@ void main() {
         selectors: SelectorConfig.defaults,
       );
       expect(observer, contains('} catch (_) {'));
-      expect(observer, contains("if (sourceLabel === 'auto' && recordAutoRetry(item.img))"));
+      expect(observer, contains("if (sourceLabel === 'auto' && recordAutoRetry(item.srcKey))"));
       expect(observer, contains("} else if (sourceLabel === 'auto') {"));
     });
 

@@ -52,13 +52,7 @@ function aiStudioCheckPaneStatus(cfg) {
       const runButtons = document.querySelectorAll('ms-run-button button, run-button button');
       for (const btn of runButtons) {
         if (!isVisible(btn)) continue;
-        const aria = btn.getAttribute('aria-label') || '';
-        const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (__aiStudioMatchesStopText(aria)) {
-          isGenerating = true;
-          break;
-        }
-        if (txt === 'stop' || txt === 'cancel' || txt === '停止' || txt === 'キャンセル' || txt === 'stop_circle') {
+        if (__aiStudioIsStopButtonText(btn)) {
           isGenerating = true;
           break;
         }

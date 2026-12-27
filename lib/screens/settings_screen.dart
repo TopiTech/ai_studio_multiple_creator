@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
 import '../models/app_settings.dart';
+import '../services/gemini_api_service.dart';
+import '../utils/text_utils.dart';
 import '../widgets/api_advanced_params_dialog.dart';
 import '../widgets/api_cost_summary_card.dart';
 import '../widgets/library_storage_card.dart';
@@ -56,8 +58,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   int? _pendingSliderStaggerMs;
   bool _obscureApiKey = true;
   bool _testingConnection = false;
+  GeminiCancelToken? _connectionTestCancelToken;
   bool _isSaving = false;
   bool _isConfirmingDiscard = false;
+  bool _userClearedApiKey = false;
   int _connectionTestSeq = 0;
   final Set<int> _loggingOutAccounts = {};
   String? _connectionMessage;
@@ -85,6 +89,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _computeIsDirty() {
     final s = _lastSyncedSettings;
     final maxAccounts = s.webViewAccountMode.maxAccountCount;
+    final showMultiFields = widget.controller.supportsMultiAccount;
     return _apiKeyCtrl.text != s.geminiApiKey ||
         _customModelCtrl.text != s.customApiModelId ||
         _promptOptimizationModelCtrl.text != s.promptOptimizationModelId ||
@@ -93,13 +98,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
         (s.userAgentPreset == UserAgentPreset.custom &&
             _customUaCtrl.text != s.customUserAgent) ||
         _account1LabelCtrl.text != s.account1Label ||
-        (maxAccounts >= 2 && _account2LabelCtrl.text != s.account2Label) ||
+        ((showMultiFields || maxAccounts >= 2) &&
+            _account2LabelCtrl.text != s.account2Label) ||
         (maxAccounts >= 3 && _account3LabelCtrl.text != s.account3Label) ||
         (maxAccounts >= 4 && _account4LabelCtrl.text != s.account4Label) ||
         _selectorJsonCtrl.text != _lastSyncedSelectorPrettyJson;
   }
 
   void _resetControllersToSettings(AppSettings s) {
+    _connectionTestCancelToken?.cancel();
+    _connectionTestCancelToken = null;
+    _testingConnection = false;
+    _connectionMessage = null;
+    _connectionOk = false;
+    _userClearedApiKey = false;
     _lastSyncedSettings = s;
     _lastSyncedSelectorPrettyJson = s.selectorConfig.toPrettyJson();
     _apiKeyCtrl.text = s.geminiApiKey;
@@ -120,31 +132,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (!mounted) return;
     var needsRebuild = false;
     if (_apiKeyCtrl.text != _prevApiKeyText) {
+      final normalizedChanged =
+          _apiKeyCtrl.text.trim() != _prevApiKeyText.trim();
+      _userClearedApiKey =
+          _apiKeyCtrl.text.trim().isEmpty &&
+          (_userClearedApiKey || _prevApiKeyText.trim().isNotEmpty);
       _prevApiKeyText = _apiKeyCtrl.text;
-      _connectionTestSeq++;
-      if (_testingConnection ||
-          _apiKeyError != null ||
-          _connectionMessage != null ||
-          _connectionOk) {
-        _testingConnection = false;
-        _apiKeyError = null;
-        _connectionMessage = null;
-        _connectionOk = false;
-        needsRebuild = true;
+      if (normalizedChanged) {
+        _connectionTestCancelToken?.cancel();
+        _connectionTestCancelToken = null;
+        _connectionTestSeq++;
+        if (_testingConnection ||
+            _apiKeyError != null ||
+            _connectionMessage != null ||
+            _connectionOk) {
+          _testingConnection = false;
+          _apiKeyError = null;
+          _connectionMessage = null;
+          _connectionOk = false;
+          needsRebuild = true;
+        }
       }
     }
     if (_customModelCtrl.text != _prevCustomModelText) {
+      final normalizedChanged =
+          AppSettings.normalizeModelId(_customModelCtrl.text) !=
+          AppSettings.normalizeModelId(_prevCustomModelText);
       _prevCustomModelText = _customModelCtrl.text;
-      _connectionTestSeq++;
-      if (_testingConnection ||
-          _customModelError != null ||
-          _connectionMessage != null ||
-          _connectionOk) {
-        _testingConnection = false;
-        _customModelError = null;
-        _connectionMessage = null;
-        _connectionOk = false;
-        needsRebuild = true;
+      if (normalizedChanged) {
+        _connectionTestCancelToken?.cancel();
+        _connectionTestCancelToken = null;
+        _connectionTestSeq++;
+        if (_testingConnection ||
+            _customModelError != null ||
+            _connectionMessage != null ||
+            _connectionOk) {
+          _testingConnection = false;
+          _customModelError = null;
+          _connectionMessage = null;
+          _connectionOk = false;
+          needsRebuild = true;
+        }
       }
     }
     if (_promptOptimizationModelCtrl.text != _prevPromptOptModelText) {
@@ -271,6 +299,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       widget.controller.addListener(_handleExternalSettingsChange);
       _staggerSaveDebounce?.cancel();
       _pendingSliderStaggerMs = null;
+      _connectionTestCancelToken?.cancel();
+      _connectionTestCancelToken = null;
       _connectionTestSeq++;
       _testingConnection = false;
       _isSaving = false;
@@ -414,6 +444,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     _observedIsBusy = nextIsBusy;
     _observedSupportsMultiAccount = nextSupportsMulti;
+    if (nextIsBusy) {
+      _staggerSaveDebounce?.cancel();
+      _pendingSliderStaggerMs = null;
+    }
     if (settingsChanged) {
       _syncSettingsFields(next);
     }
@@ -423,6 +457,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     widget.controller.removeListener(_handleExternalSettingsChange);
+    _connectionTestCancelToken?.cancel();
+    _connectionTestCancelToken = null;
     _lifecycleListener.dispose();
     _staggerSaveDebounce?.cancel();
     for (final c in _allControllers) {
@@ -451,6 +487,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         context,
         () => activeCtrl.setBroadcastStagger(intervalMs: rounded),
         errorPrefix: '送信間隔の保存に失敗しました',
+        showSnackBar: _showSettingsSnackBar,
       ).whenComplete(() {
         if (mounted &&
             identical(widget.controller, activeCtrl) &&
@@ -510,14 +547,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final submittedSelectorText = _selectorJsonCtrl.text;
     SelectorConfig? parsedSelectors;
     String? nextSelectorError;
-    try {
-      parsedSelectors = SelectorConfig.tryParseStrictJson(
-        submittedSelectorText,
-      );
-    } on FormatException catch (e) {
-      nextSelectorError = e.message;
-    } catch (e) {
-      nextSelectorError = 'JSON 構文エラー: $e';
+    if (submittedSelectorText.length > SelectorConfig.maxRawJsonLength) {
+      nextSelectorError =
+          'セレクタ JSON が長すぎます（${SelectorConfig.maxRawJsonLength} 文字以内）。';
+    } else {
+      try {
+        parsedSelectors = SelectorConfig.tryParseStrictJson(
+          submittedSelectorText,
+        );
+      } on FormatException catch (e) {
+        nextSelectorError = e.message;
+      } catch (e) {
+        nextSelectorError = 'JSON 構文エラー: ${sanitizeErrorForUi(e)}';
+      }
     }
 
     final apiKey = _apiKeyCtrl.text.trim();
@@ -584,6 +626,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ? 'アカウント4'
         : _account4LabelCtrl.text.trim();
     final activeCtrl = widget.controller;
+    final shouldClearApiKey =
+        apiKey.isEmpty &&
+        (_userClearedApiKey || _lastSyncedSettings.geminiApiKey.trim().isNotEmpty);
     try {
       final validSelectors = parsedSelectors;
       await activeCtrl.mutateSettings(
@@ -593,15 +638,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
           promptOptimizationModelId: normalizedPromptOptimizationModel,
           aiStudioUrl: resolvedUrl,
           aiStudioImageUrl: resolvedImageUrl,
-          customUserAgent: isCustomUaPreset ? customUa : null,
+          customUserAgent: current.userAgentPreset == UserAgentPreset.custom
+              ? customUa
+              : null,
           account1Label: acc1Label,
           account2Label: acc2Label,
           account3Label: acc3Label,
           account4Label: acc4Label,
           selectorConfig: validSelectors,
         ),
+        clearApiKey: shouldClearApiKey,
+        blockWhileRunning: true,
       );
       if (!mounted || !identical(widget.controller, activeCtrl)) return;
+      _userClearedApiKey = false;
       final saved = activeCtrl.settings;
       _lastSyncedSettings = saved;
       _lastSyncedSelectorPrettyJson = saved.selectorConfig.toPrettyJson();
@@ -643,7 +693,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _showSettingsSnackBar('設定を保存しました。');
     } catch (e) {
       if (!mounted || !identical(widget.controller, activeCtrl)) return;
-      _showSettingsSnackBar('設定の保存に失敗しました: $e');
+      _showSettingsSnackBar('設定の保存に失敗しました: ${sanitizeErrorForUi(e)}');
     } finally {
       if (mounted && identical(widget.controller, activeCtrl)) {
         setState(() => _isSaving = false);
@@ -668,6 +718,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     final activeCtrl = widget.controller;
+    _connectionTestCancelToken?.cancel();
+    final cancelToken = GeminiCancelToken();
+    _connectionTestCancelToken = cancelToken;
     final testSeq = ++_connectionTestSeq;
     setState(() {
       _testingConnection = true;
@@ -685,11 +738,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       (ok, msg) = await activeCtrl.testApiConnection(
         apiKey: trimmedKey,
         modelId: modelId,
+        cancelToken: cancelToken,
       );
     } catch (e) {
       ok = false;
-      msg = '接続エラー: $e';
+      msg = '接続エラー: ${sanitizeErrorForUi(e)}';
     } finally {
+      if (identical(_connectionTestCancelToken, cancelToken)) {
+        _connectionTestCancelToken = null;
+      }
       if (mounted &&
           identical(widget.controller, activeCtrl) &&
           testSeq == _connectionTestSeq) {
@@ -707,18 +764,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     required String errorPrefix,
   }) async {
     final activeCtrl = widget.controller;
-    final prevNotice = activeCtrl.lastGlobalNotice;
+    final prevNoticeSeq = activeCtrl.globalNoticeSeq;
     final succeeded = await runGuardedUiAction(
       context,
       action,
       errorPrefix: errorPrefix,
+      showSnackBar: _showSettingsSnackBar,
     );
     if (!mounted || !identical(widget.controller, activeCtrl)) return;
     final notice = activeCtrl.lastGlobalNotice;
     if (succeeded &&
         notice != null &&
         notice.isNotEmpty &&
-        notice != prevNotice) {
+        activeCtrl.globalNoticeSeq != prevNoticeSeq) {
       _showSettingsSnackBar(notice);
     }
   }
@@ -726,7 +784,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _logoutAccount(int accountIndex) async {
     if (_loggingOutAccounts.contains(accountIndex)) return;
     final activeCtrl = widget.controller;
-    final prevNotice = activeCtrl.lastGlobalNotice;
+    final prevNoticeSeq = activeCtrl.globalNoticeSeq;
     setState(() => _loggingOutAccounts.add(accountIndex));
     try {
       final ok = await activeCtrl.logoutAccount(accountIndex);
@@ -734,7 +792,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final label = activeCtrl.settings.accountLabel(accountIndex);
       final notice = activeCtrl.lastGlobalNotice;
       final String? changedNotice =
-          notice != null && notice.isNotEmpty && notice != prevNotice
+          notice != null &&
+                  notice.isNotEmpty &&
+                  activeCtrl.globalNoticeSeq != prevNoticeSeq
               ? notice
               : null;
       final busy =
@@ -755,7 +815,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _showSettingsSnackBar(message);
     } catch (e) {
       if (!mounted || !identical(widget.controller, activeCtrl)) return;
-      _showSettingsSnackBar('ログアウトに失敗しました: $e');
+      _showSettingsSnackBar('ログアウトに失敗しました: ${sanitizeErrorForUi(e)}');
     } finally {
       if (mounted) {
         if (identical(widget.controller, activeCtrl)) {
@@ -809,6 +869,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           return;
         }
         _isConfirmingDiscard = true;
+        final dialogCtrl = widget.controller;
         final bool? leave;
         try {
           leave = await showDialog<bool>(
@@ -831,7 +892,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         } finally {
           _isConfirmingDiscard = false;
         }
-        if (leave == true && mounted) {
+        if (leave == true &&
+            mounted &&
+            widget.isActive &&
+            identical(widget.controller, dialogCtrl)) {
           setState(() => _resetControllersToSettings(_lastSyncedSettings));
           if (!context.mounted) return;
           final nav = Navigator.of(context);
@@ -871,12 +935,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         '有効にすると、メイン画面に「最新バッチを精査」「画像回収」「自動送信」「タイムラグ」「2アカウント切替・全画面リセット」などの詳細コントロールを表示します。',
                       ),
                       value: settings.advancedMode,
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) => runGuardedUiAction(
                               context,
                               () => ctrl.setAdvancedMode(v),
                               errorPrefix: 'アドバンスモードの更新に失敗しました',
+                              showSnackBar: _showSettingsSnackBar,
                             ),
                     ),
                     const Divider(height: 8),
@@ -893,7 +958,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         '横長・デスクトップ画面でグリッドの代わりに1ページのみ表示し、バックグラウンドで4画面へ同時送信します（モバイルのタブ表示では標準でこの動作になります）。',
                       ),
                       value: settings.headlessMode,
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) => _runControllerActionWithNotice(
                               () => ctrl.setHeadlessMode(v),
@@ -915,6 +980,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   children: [
                     TextField(
                       controller: _apiKeyCtrl,
+                      enabled: !_isSaving,
                       obscureText: _obscureApiKey,
                       autocorrect: false,
                       enableSuggestions: false,
@@ -964,7 +1030,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           )
                           .toList(),
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (value) async {
                               if (value != null) {
@@ -983,6 +1049,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 12),
                     TextField(
                       controller: _customModelCtrl,
+                      enabled: !_isSaving,
                       autocorrect: false,
                       enableSuggestions: false,
                       smartDashesType: SmartDashesType.disabled,
@@ -999,8 +1066,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       children: [
                         OutlinedButton.icon(
                           onPressed: _testingConnection
-                              ? null
-                              : _testConnection,
+                              ? () {
+                                  _connectionTestCancelToken?.cancel();
+                                  _connectionTestCancelToken = null;
+                                  _connectionTestSeq++;
+                                  setState(() => _testingConnection = false);
+                                }
+                              : (_isSaving ? null : _testConnection),
                           icon: _testingConnection
                               ? const SizedBox(
                                   width: 14,
@@ -1010,7 +1082,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   ),
                                 )
                               : const Icon(Icons.network_check),
-                          label: const Text('API 接続テスト'),
+                          label: Text(
+                            _testingConnection ? 'テスト中止' : 'API 接続テスト',
+                          ),
                         ),
                         const SizedBox(width: 12),
                         if (_connectionMessage != null)
@@ -1035,7 +1109,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         '長辺 2048px 超や大容量画像を自動圧縮し、それでも 14MB を超える場合は Gemini Files API 経由で送信します。',
                       ),
                       value: settings.autoResizeReferenceImages,
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) => runGuardedUiAction(
                               context,
@@ -1045,6 +1119,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                               ),
                               errorPrefix: '自動リサイズ設定の変更に失敗しました',
+                              showSnackBar: _showSettingsSnackBar,
                             ),
                     ),
                     const Divider(height: 16),
@@ -1058,12 +1133,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         '送信のたびに Gemini API でプロンプトを具体化・最適化してから送信します（API キーを使用。WebView / API 両モード対応）。',
                       ),
                       value: settings.promptOptimizationEnabled,
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) => runGuardedUiAction(
                               context,
                               () => ctrl.setPromptOptimization(enabled: v),
                               errorPrefix: 'プロンプト自動最適化設定の変更に失敗しました',
+                              showSnackBar: _showSettingsSnackBar,
                             ),
                     ),
                     const SizedBox(height: 8),
@@ -1072,6 +1148,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         'settings_prompt_optimization_model_field',
                       ),
                       controller: _promptOptimizationModelCtrl,
+                      enabled: !_isSaving,
                       autocorrect: false,
                       enableSuggestions: false,
                       smartDashesType: SmartDashesType.disabled,
@@ -1136,12 +1213,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         '同時送信によるレート制限・タイムアウト等のエラーを防ぐため、画面ごとに待機時間を空けて順番に送信します（WebView / 有料 API 共通）。',
                       ),
                       value: settings.broadcastStaggerEnabled,
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) => runGuardedUiAction(
                               context,
                               () => ctrl.setBroadcastStagger(enabled: v),
                               errorPrefix: 'タイムラグ設定の更新に失敗しました',
+                              showSnackBar: _showSettingsSnackBar,
                             ),
                     ),
                     const SizedBox(height: 8),
@@ -1160,7 +1238,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       label: AppSettings.formatBroadcastStaggerLabel(
                         displayedStaggerMs,
                       ),
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) {
                               final rounded = ((v / 500).round() * 500).clamp(
@@ -1180,7 +1258,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 },
                               );
                             },
-                      onChangeEnd: isBusy
+                      onChangeEnd: (isBusy || _isSaving)
                           ? null
                           : (v) {
                               final rounded = ((v / 500).round() * 500).clamp(
@@ -1201,7 +1279,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               AppSettings.formatBroadcastStaggerLabel(ms),
                             ),
                             selected: displayedStaggerMs == ms,
-                            onSelected: isBusy
+                            onSelected: (isBusy || _isSaving)
                                 ? null
                                 : (_) {
                                     _staggerSaveDebounce?.cancel();
@@ -1215,6 +1293,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         intervalMs: ms,
                                       ),
                                       errorPrefix: '送信間隔の保存に失敗しました',
+                                      showSnackBar: _showSettingsSnackBar,
                                     );
                                   },
                           ),
@@ -1251,7 +1330,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           )
                           .toList(),
                       selected: {settings.defaultWebViewContentMode},
-                      onSelectionChanged: isBusy
+                      onSelectionChanged: (isBusy || _isSaving)
                           ? null
                           : (set) => runGuardedUiAction(
                               context,
@@ -1261,11 +1340,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                               ),
                               errorPrefix: 'デフォルトモードの変更に失敗しました',
+                              showSnackBar: _showSettingsSnackBar,
                             ),
                     ),
                     const SizedBox(height: 12),
                     TextField(
                       controller: _aiStudioUrlCtrl,
+                      enabled: !_isSaving,
                       keyboardType: TextInputType.url,
                       autocorrect: false,
                       enableSuggestions: false,
@@ -1280,6 +1361,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 12),
                     TextField(
                       controller: _aiStudioImageUrlCtrl,
+                      enabled: !_isSaving,
                       keyboardType: TextInputType.url,
                       autocorrect: false,
                       enableSuggestions: false,
@@ -1317,7 +1399,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           )
                           .toList(),
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (value) async {
                               if (value != null) {
@@ -1338,15 +1420,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   () => ctrl.mutateSettings(
                                     (current) => current.copyWith(
                                       userAgentPreset: value,
-                                      customUserAgent:
-                                          value == UserAgentPreset.custom
-                                          ? (hasInvalidCustomUa
-                                                ? ''
-                                                : customUa)
-                                          : null,
                                     ),
                                   ),
                                   errorPrefix: 'User-Agent の変更に失敗しました',
+                                  showSnackBar: _showSettingsSnackBar,
                                 );
                                 if (mounted &&
                                     identical(widget.controller, ctrl) &&
@@ -1360,6 +1437,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       const SizedBox(height: 12),
                       TextField(
                         controller: _customUaCtrl,
+                        enabled: !_isSaving,
                         autocorrect: false,
                         enableSuggestions: false,
                         smartDashesType: SmartDashesType.disabled,
@@ -1379,7 +1457,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         '画像生成モード時に MutationObserver で新規画像を検知してローカルライブラリへ自動保存します',
                       ),
                       value: settings.autoCaptureWebviewImages,
-                      onChanged: isBusy
+                      onChanged: (isBusy || _isSaving)
                           ? null
                           : (v) => runGuardedUiAction(
                               context,
@@ -1389,6 +1467,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                               ),
                               errorPrefix: '自動キャプチャ設定の更新に失敗しました',
+                              showSnackBar: _showSettingsSnackBar,
                             ),
                     ),
                     const Divider(height: 24),
@@ -1428,7 +1507,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               )
                               .toList(),
                           selected: {settings.webViewAccountMode},
-                          onSelectionChanged: isBusy
+                          onSelectionChanged: (isBusy || _isSaving)
                               ? null
                               : (set) => _runControllerActionWithNotice(
                                   () => ctrl.setWebViewAccountMode(set.first),
@@ -1450,18 +1529,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         final field1 = TextField(
                           key: const ValueKey('settings_account_label_1'),
                           controller: _account1LabelCtrl,
+                          enabled: !_isSaving,
+                          maxLength: AppSettings.maxAccountLabelLength,
                           decoration: const InputDecoration(
                             labelText: 'アカウント1 表示名',
                             border: OutlineInputBorder(),
+                            counterText: '',
                           ),
                         );
                         final showMultiFields = ctrl.supportsMultiAccount;
                         final field2 = TextField(
                           key: const ValueKey('settings_account_label_2'),
                           controller: _account2LabelCtrl,
+                          enabled: !_isSaving,
+                          maxLength: AppSettings.maxAccountLabelLength,
                           decoration: const InputDecoration(
                             labelText: 'アカウント2 表示名',
                             border: OutlineInputBorder(),
+                            counterText: '',
                           ),
                         );
                         final showFourFields =
@@ -1471,17 +1556,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         final field3 = TextField(
                           key: const ValueKey('settings_account_label_3'),
                           controller: _account3LabelCtrl,
+                          enabled: !_isSaving,
+                          maxLength: AppSettings.maxAccountLabelLength,
                           decoration: const InputDecoration(
                             labelText: 'アカウント3 表示名',
                             border: OutlineInputBorder(),
+                            counterText: '',
                           ),
                         );
                         final field4 = TextField(
                           key: const ValueKey('settings_account_label_4'),
                           controller: _account4LabelCtrl,
+                          enabled: !_isSaving,
+                          maxLength: AppSettings.maxAccountLabelLength,
                           decoration: const InputDecoration(
                             labelText: 'アカウント4 表示名',
                             border: OutlineInputBorder(),
+                            counterText: '',
                           ),
                         );
                         if (!showMultiFields) {
@@ -1603,6 +1694,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 8),
                     TextField(
                       controller: _selectorJsonCtrl,
+                      enabled: !_isSaving,
                       maxLines: selectorEditorMaxLines,
                       autocorrect: false,
                       enableSuggestions: false,

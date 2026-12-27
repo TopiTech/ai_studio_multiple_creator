@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -24,7 +25,14 @@ class MainActivity : FlutterActivity() {
         private const val GENERATED_IMAGES_DIR = "generated_images"
         private const val MAX_FILE_NAME_LENGTH = 200
         private const val MAX_INLINE_WRITE_BYTES = 10 * 1024 * 1024
-        private val INVALID_FILE_NAME_CHARS = setOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
+        private const val MAX_CANCELLED_WRITES = 128
+        private val INVALID_FILE_NAME_CHARS = setOf(
+            '/', '\\', ':', '*', '?', '"', '<', '>', '|',
+            '\u200B', '\u200C', '\u200D', '\u200E', '\u200F',
+            '\u202A', '\u202B', '\u202C', '\u202D', '\u202E',
+            '\u2066', '\u2067', '\u2068', '\u2069',
+            '\uFEFF',
+        )
         private val MIME_TYPE_REGEX =
             Regex("^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}$")
     }
@@ -32,7 +40,24 @@ class MainActivity : FlutterActivity() {
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val deleteExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val isEngineAttached = AtomicBoolean(false)
+    private val cancelledWrites = ConcurrentHashMap<String, AtomicBoolean>()
+    private val cancelledWriteOrder = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private var safExportChannel: MethodChannel? = null
+
+    private fun safeArgsMap(raw: Any?): Map<*, *>? = raw as? Map<*, *>
+
+    private fun safeStringArg(args: Map<*, *>?, key: String): String? =
+        args?.get(key) as? String
+
+    private fun safeBytesArg(args: Map<*, *>?, key: String): ByteArray? =
+        args?.get(key) as? ByteArray
+
+    private fun isWriteCancelled(cancelFlag: AtomicBoolean?): Boolean {
+        return (cancelFlag?.get() == true) ||
+            Thread.currentThread().isInterrupted ||
+            !isEngineAttached.get() ||
+            isDestroyed
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -43,8 +68,30 @@ class MainActivity : FlutterActivity() {
             SAF_EXPORT_CHANNEL,
         ).also { channel ->
             channel.setMethodCallHandler { call, result ->
+                val args = safeArgsMap(call.arguments)
+                if (call.method == "cancelWrite") {
+                    val requestId = safeStringArg(args, "requestId")?.trim()
+                    if (requestId.isNullOrEmpty()) {
+                        result.error("INVALID_ARGS", "Invalid requestId", null)
+                        return@setMethodCallHandler
+                    }
+                    val inserted = AtomicBoolean(true)
+                    val existing = cancelledWrites.putIfAbsent(requestId, inserted)
+                    if (existing != null) {
+                        existing.set(true)
+                    } else {
+                        cancelledWriteOrder.add(requestId)
+                        while (cancelledWrites.size > MAX_CANCELLED_WRITES) {
+                            val oldest = cancelledWriteOrder.poll() ?: break
+                            cancelledWrites.remove(oldest)
+                        }
+                    }
+                    result.success(true)
+                    return@setMethodCallHandler
+                }
+
                 if (call.method == "deleteDocument") {
-                    val docUriRaw = call.argument<String>("documentUri")
+                    val docUriRaw = safeStringArg(args, "documentUri")
                     val parsedDocUri = docUriRaw?.let { runCatching { Uri.parse(it) }.getOrNull() }
                     if (docUriRaw.isNullOrBlank() ||
                         parsedDocUri == null ||
@@ -61,12 +108,25 @@ class MainActivity : FlutterActivity() {
                             if (!isEngineAttached.get() || isDestroyed) {
                                 return@execute
                             }
-                            val deleted = runCatching {
-                                DocumentsContract.deleteDocument(contentResolver, parsedDocUri)
-                            }.getOrDefault(false)
-                            runOnUiThread {
-                                if (isEngineAttached.get() && !isDestroyed) {
-                                    result.success(deleted)
+                            try {
+                                val deleted = DocumentsContract.deleteDocument(
+                                    contentResolver,
+                                    parsedDocUri,
+                                )
+                                runOnUiThread {
+                                    if (isEngineAttached.get() && !isDestroyed) {
+                                        result.success(deleted)
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    if (isEngineAttached.get() && !isDestroyed) {
+                                        result.error(
+                                            "SAF_DELETE_FAILED",
+                                            e.message ?: e.javaClass.simpleName,
+                                            null,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -86,12 +146,13 @@ class MainActivity : FlutterActivity() {
                     return@setMethodCallHandler
                 }
 
-                val treeUriRaw = call.argument<String>("treeUri")
-                val safeFileName = call.argument<String>("fileName")?.trim()
-                val mimeType = call.argument<String>("mimeType")?.trim()
-                val bytes = if (isStreamFromFile) null else call.argument<ByteArray>("bytes")
+                val requestId = safeStringArg(args, "requestId")?.trim()?.takeIf { it.isNotEmpty() }
+                val treeUriRaw = safeStringArg(args, "treeUri")
+                val rawFileName = safeStringArg(args, "fileName")
+                val mimeType = safeStringArg(args, "mimeType")?.trim()
+                val bytes = if (isStreamFromFile) null else safeBytesArg(args, "bytes")
                 val sourceFilePath = if (isStreamFromFile) {
-                    call.argument<String>("sourceFilePath")?.trim()
+                    safeStringArg(args, "sourceFilePath")?.trim()
                 } else {
                     null
                 }
@@ -108,12 +169,15 @@ class MainActivity : FlutterActivity() {
                     !runCatching {
                         DocumentsContract.isTreeUri(parsedTreeUri)
                     }.getOrDefault(false) ||
-                    safeFileName == null ||
-                    !isValidFileName(safeFileName) ||
+                    rawFileName == null ||
+                    !isValidFileName(rawFileName) ||
                     mimeType.isNullOrEmpty() ||
                     !MIME_TYPE_REGEX.matches(mimeType) ||
                     invalidPayload
                 ) {
+                    if (requestId != null) {
+                        cancelledWrites.remove(requestId)
+                    }
                     result.error(
                         "INVALID_ARGS",
                         "Invalid treeUri, fileName, mimeType, or payload",
@@ -122,9 +186,22 @@ class MainActivity : FlutterActivity() {
                     return@setMethodCallHandler
                 }
 
+                val safeFileName = rawFileName
+                val cancelFlag = requestId?.let {
+                    cancelledWrites.computeIfAbsent(it) { AtomicBoolean(false) }
+                }
+
                 try {
                     ioExecutor.execute {
-                        if (!isEngineAttached.get() || isDestroyed) {
+                        if (isWriteCancelled(cancelFlag)) {
+                            if (requestId != null) {
+                                cancelledWrites.remove(requestId)
+                            }
+                            runOnUiThread {
+                                if (isEngineAttached.get() && !isDestroyed) {
+                                    result.error("SAF_EXPORT_CANCELLED", "SAF export cancelled", null)
+                                }
+                            }
                             return@execute
                         }
                         var createdUri: Uri? = null
@@ -134,10 +211,7 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 null
                             }
-                            if (Thread.currentThread().isInterrupted ||
-                                !isEngineAttached.get() ||
-                                isDestroyed
-                            ) {
+                            if (isWriteCancelled(cancelFlag)) {
                                 throw InterruptedIOException("SAF export cancelled")
                             }
                             val treeDocId = DocumentsContract.getTreeDocumentId(parsedTreeUri)
@@ -152,6 +226,9 @@ class MainActivity : FlutterActivity() {
                                 safeFileName,
                             ) ?: throw IOException("Failed to create SAF document: $safeFileName")
                             createdUri = targetUri
+                            if (isWriteCancelled(cancelFlag)) {
+                                throw InterruptedIOException("SAF export cancelled")
+                            }
 
                             val outputStream = try {
                                 contentResolver.openOutputStream(targetUri, "wt")
@@ -166,10 +243,7 @@ class MainActivity : FlutterActivity() {
                                     val buffer = ByteArray(64 * 1024)
                                     FileInputStream(sourceFile).use { input ->
                                         while (true) {
-                                            if (Thread.currentThread().isInterrupted ||
-                                                !isEngineAttached.get() ||
-                                                isDestroyed
-                                            ) {
+                                            if (isWriteCancelled(cancelFlag)) {
                                                 throw InterruptedIOException("SAF export cancelled")
                                             }
                                             val read = input.read(buffer)
@@ -180,15 +254,16 @@ class MainActivity : FlutterActivity() {
                                         }
                                     }
                                 } else {
-                                    if (Thread.currentThread().isInterrupted ||
-                                        !isEngineAttached.get() ||
-                                        isDestroyed
-                                    ) {
+                                    if (isWriteCancelled(cancelFlag)) {
                                         throw InterruptedIOException("SAF export cancelled")
                                     }
                                     output.write(bytes!!)
                                 }
                                 output.flush()
+                            }
+
+                            if (isWriteCancelled(cancelFlag)) {
+                                throw InterruptedIOException("SAF export cancelled")
                             }
 
                             runOnUiThread {
@@ -210,16 +285,28 @@ class MainActivity : FlutterActivity() {
                             }
                             runOnUiThread {
                                 if (isEngineAttached.get() && !isDestroyed) {
+                                    val code = if (e is InterruptedIOException) {
+                                        "SAF_EXPORT_CANCELLED"
+                                    } else {
+                                        "SAF_EXPORT_FAILED"
+                                    }
                                     result.error(
-                                        "SAF_EXPORT_FAILED",
+                                        code,
                                         e.message ?: e.javaClass.simpleName,
                                         null,
                                     )
                                 }
                             }
+                        } finally {
+                            if (requestId != null) {
+                                cancelledWrites.remove(requestId)
+                            }
                         }
                     }
                 } catch (e: RejectedExecutionException) {
+                    if (requestId != null) {
+                        cancelledWrites.remove(requestId)
+                    }
                     result.error(
                         "SAF_EXECUTOR_SHUTDOWN",
                         e.message ?: "Executor is shut down",
@@ -234,19 +321,28 @@ class MainActivity : FlutterActivity() {
         if (fileName.isNullOrEmpty() || fileName.length > MAX_FILE_NAME_LENGTH) {
             return false
         }
+        if (fileName != fileName.trim()) {
+            return false
+        }
         if (fileName == "." || fileName == ".." || fileName.endsWith('.')) {
             return false
         }
         return fileName.none { ch ->
-            ch.code < 0x20 || ch.code == 0x7F || ch in INVALID_FILE_NAME_CHARS
+            ch.code < 0x20 ||
+                (ch.code in 0x7F..0x9F) ||
+                ch in INVALID_FILE_NAME_CHARS
         }
     }
 
     private fun isSymbolicLink(file: File): Boolean {
         return try {
             OsConstants.S_ISLNK(Os.lstat(file.path).st_mode)
-        } catch (_: ErrnoException) {
-            false
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.ENOENT) {
+                false
+            } else {
+                true
+            }
         }
     }
 
@@ -264,6 +360,14 @@ class MainActivity : FlutterActivity() {
         if (!canonicalSource.path.startsWith(allowedPrefix)) {
             throw SecurityException("Source file is outside allowed directory")
         }
+        var walk: File? = rawSource.parentFile
+        while (walk != null &&
+            walk.canonicalFile.path.startsWith(allowedPrefix)) {
+            if (isSymbolicLink(walk)) {
+                throw SecurityException("Source directory must not contain symbolic links")
+            }
+            walk = walk.parentFile
+        }
         if (!canonicalSource.exists() || !canonicalSource.isFile || canonicalSource.length() <= 0L) {
             throw IOException("Source file is missing or empty: ${canonicalSource.name}")
         }
@@ -272,6 +376,8 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         isEngineAttached.set(false)
+        cancelledWrites.values.forEach { it.set(true) }
+        cancelledWrites.clear()
         safExportChannel?.setMethodCallHandler(null)
         safExportChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -279,6 +385,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         isEngineAttached.set(false)
+        cancelledWrites.values.forEach { it.set(true) }
+        cancelledWrites.clear()
         ioExecutor.shutdownNow()
         deleteExecutor.shutdownNow()
         super.onDestroy()

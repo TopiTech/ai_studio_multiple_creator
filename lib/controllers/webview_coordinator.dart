@@ -9,6 +9,7 @@ import '../models/app_settings.dart';
 import '../models/generation_models.dart';
 import '../services/ai_studio_js_bridge.dart';
 import '../services/webview_profile_manager.dart';
+import '../utils/text_utils.dart';
 import '../widgets/ui_helpers.dart';
 import 'headless_batch_controller.dart';
 import 'library_controller.dart';
@@ -288,9 +289,8 @@ class WebViewCoordinator extends ChangeNotifier {
 
   static bool isGoogleLoginUrl(String? url) {
     if (url == null || url.trim().isEmpty) return false;
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || uri.userInfo.isNotEmpty) return false;
-    if (uri.scheme.toLowerCase() != 'https') return false;
+    final uri = AppSettings.tryParseStrictHttpOrHttpsUri(url);
+    if (uri == null || uri.scheme.toLowerCase() != 'https') return false;
     if (uri.hasPort && uri.port != 443) return false;
     final host = AppSettings.canonicalHost(uri.host);
     return host == 'accounts.google.com' ||
@@ -299,22 +299,23 @@ class WebViewCoordinator extends ChangeNotifier {
 
   static bool isAiStudioUrl(String? url) {
     if (url == null || url.trim().isEmpty) return false;
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || uri.userInfo.isNotEmpty) return false;
-    if (uri.scheme.toLowerCase() != 'https') return false;
+    final uri = AppSettings.tryParseStrictHttpOrHttpsUri(url);
+    if (uri == null || uri.scheme.toLowerCase() != 'https') return false;
     if (uri.hasPort && uri.port != 443) return false;
     return AppSettings.canonicalHost(uri.host) == 'aistudio.google.com';
   }
 
   static bool isSameNormalizedUrl(String currentUrl, String targetUrl) {
-    final cur = Uri.tryParse(currentUrl.trim());
-    final tgt = Uri.tryParse(targetUrl.trim());
+    final cur = AppSettings.tryParseStrictHttpOrHttpsUri(currentUrl);
+    final tgt = AppSettings.tryParseStrictHttpOrHttpsUri(targetUrl);
     if (cur == null || tgt == null) return false;
+    final curPath = cur.path.isEmpty ? '/' : cur.path;
+    final tgtPath = tgt.path.isEmpty ? '/' : tgt.path;
     return cur.scheme.toLowerCase() == tgt.scheme.toLowerCase() &&
         AppSettings.canonicalHost(cur.host) ==
             AppSettings.canonicalHost(tgt.host) &&
         cur.port == tgt.port &&
-        cur.path == tgt.path &&
+        curPath == tgtPath &&
         cur.query == tgt.query;
   }
 
@@ -356,16 +357,24 @@ class WebViewCoordinator extends ChangeNotifier {
     return result;
   }
 
-  static Map<String, dynamic>? parseJsReport(dynamic rawValue) {
-    if (rawValue is Map) {
-      return Map<String, dynamic>.from(rawValue);
+  static Map<String, dynamic>? _toStringKeyMapOrNull(Object? raw) {
+    if (raw is! Map) return null;
+    final result = <String, dynamic>{};
+    for (final entry in raw.entries) {
+      final key = entry.key;
+      if (key is! String) return null;
+      result[key] = entry.value;
     }
+    return result;
+  }
+
+  static Map<String, dynamic>? parseJsReport(dynamic rawValue) {
+    final direct = _toStringKeyMapOrNull(rawValue);
+    if (direct != null) return direct;
     if (rawValue is String && rawValue.isNotEmpty) {
       try {
         final decoded = jsonDecode(rawValue);
-        if (decoded is Map) {
-          return Map<String, dynamic>.from(decoded);
-        }
+        return _toStringKeyMapOrNull(decoded);
       } catch (_) {}
     }
     return null;
@@ -374,17 +383,16 @@ class WebViewCoordinator extends ChangeNotifier {
   bool isAllowedAiStudioOrigin(String? url) {
     if (url == null || url.trim().isEmpty) return false;
     if (isGoogleLoginUrl(url)) return false;
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || uri.userInfo.isNotEmpty) return false;
+    final uri = AppSettings.tryParseStrictHttpOrHttpsUri(url);
+    if (uri == null) return false;
     final host = AppSettings.canonicalHost(uri.host);
     if (host.isEmpty) return false;
     final scheme = uri.scheme.toLowerCase();
-    if (scheme != 'https' && scheme != 'http') return false;
     if (host == 'aistudio.google.com') {
       return scheme == 'https' && (!uri.hasPort || uri.port == 443);
     }
     bool matchesConfiguredOrigin(String rawConfigured) {
-      final configured = Uri.tryParse(rawConfigured);
+      final configured = AppSettings.tryParseStrictHttpOrHttpsUri(rawConfigured);
       if (configured == null) return false;
       final configuredHost = AppSettings.canonicalHost(configured.host);
       return configuredHost.isNotEmpty &&
@@ -508,12 +516,52 @@ class WebViewCoordinator extends ChangeNotifier {
     }
   }
 
+  void _abortRunSettingsBestEffort(
+    int paneIndex,
+    InAppWebViewController? controller,
+    int settingsEpoch,
+  ) {
+    if (_isDisposed || controller == null) return;
+    safeUnawaited(
+      controller
+          .evaluateJavascript(
+            source:
+                '(() => {'
+                'if (typeof window.__aiStudioMultiAbortRunSettings !== "function") {'
+                '  window.__aiStudioMultiAbortRunSettings = (epoch) => {'
+                '    if (typeof epoch !== "number") return;'
+                '    if (!(window.__aiStudioAbortedRunSettingsEpochs instanceof Set)) {'
+                '      window.__aiStudioAbortedRunSettingsEpochs = new Set();'
+                '    }'
+                '    window.__aiStudioAbortedRunSettingsEpochs.add(epoch);'
+                '    if (typeof window.__aiStudioRunSettingsEpoch !== "number" || epoch > window.__aiStudioRunSettingsEpoch) {'
+                '      window.__aiStudioRunSettingsEpoch = epoch;'
+                '    }'
+                '  };'
+                '}'
+                'window.__aiStudioMultiAbortRunSettings($settingsEpoch);'
+                '})();',
+          )
+          .timeout(const Duration(seconds: 3))
+          .then<void>((_) {}, onError: (Object _) {}),
+    );
+  }
+
   void cancelPendingSettingsSync() {
     _settingsBatchSeq++;
     for (var i = 0; i < _settingsSyncSeq.length; i++) {
+      final abortedEpoch = _settingsSyncSeq[i];
       _settingsSyncSeq[i]++;
+      _pendingRunSettingsSyncOnLoad[i] = false;
+      final ctrl = _webControllers[i];
+      if (ctrl != null && _paneRunSettingsQueues[i] != null) {
+        _abortRunSettingsBestEffort(i, ctrl, abortedEpoch);
+      }
     }
-    _isSyncingSettings = false;
+    if (_isSyncingSettings) {
+      _isSyncingSettings = false;
+      _safeNotifyListeners();
+    }
   }
 
   void resetSessionContext() {
@@ -640,6 +688,7 @@ class WebViewCoordinator extends ChangeNotifier {
 
     final visibleCount = _activePaneCount();
     final navigatedPanes = <int>[];
+    final navigatedPaneSeqs = <int, int>{};
     final sameUrlPanes = <int>[];
     var loadedOrder = 0;
     for (var i = 0; i < visibleCount; i++) {
@@ -659,6 +708,15 @@ class WebViewCoordinator extends ChangeNotifier {
       final targetUrl = targetUrlForPane(i);
       if (isSameNormalizedUrl(_paneStates[i].currentUrl, targetUrl)) {
         await installObserverOnPane(i, forceConfigUpdate: true);
+        if (_isDisposed ||
+            contentModeSeq != currentContentModeSeq() ||
+            navSeq != _navigationSeq ||
+            _isBroadcasting() ||
+            _isHeadlessBusy ||
+            _mode() != WorkspaceMode.webview ||
+            !identical(_webControllers[i], controller)) {
+          return;
+        }
         if (nextMode == WebViewContentMode.image) {
           sameUrlPanes.add(i);
         }
@@ -678,6 +736,7 @@ class WebViewCoordinator extends ChangeNotifier {
       }
       if (!identical(_webControllers[i], controller)) continue;
       loadedOrder++;
+      navigatedPaneSeqs[i] = ++_paneNavigationSeq[i];
       if (nextMode == WebViewContentMode.image) {
         _pendingRunSettingsSyncOnLoad[i] = true;
         navigatedPanes.add(i);
@@ -689,12 +748,15 @@ class WebViewCoordinator extends ChangeNotifier {
       } catch (_) {
         _pendingRunSettingsSyncOnLoad[i] = false;
         navigatedPanes.remove(i);
+        navigatedPaneSeqs.remove(i);
       }
     }
     if (sameUrlPanes.isNotEmpty &&
         !_isDisposed &&
         contentModeSeq == currentContentModeSeq() &&
         navSeq == _navigationSeq &&
+        !_isBroadcasting() &&
+        !_isHeadlessBusy &&
         _isWebViewImageMode) {
       safeUnawaited(
         Future.wait(
@@ -709,6 +771,7 @@ class WebViewCoordinator extends ChangeNotifier {
         _runFallbackRunSettingsSync(
           navigatedPanes,
           navSeq: navSeq,
+          paneNavSeqs: navigatedPaneSeqs,
           contentModeSeq: contentModeSeq,
           currentContentModeSeq: currentContentModeSeq,
         ),
@@ -858,6 +921,10 @@ class WebViewCoordinator extends ChangeNotifier {
     String? captureNonce,
   }) {
     if (_isDisposed || !isValidPaneIndex(paneIndex)) return;
+    final previous = _webControllers[paneIndex];
+    if (previous != null && !identical(previous, controller)) {
+      resetWebPaneRuntime(paneIndex);
+    }
     _webControllers[paneIndex] = controller;
     if (captureNonce != null && captureNonce.isNotEmpty) {
       _paneCaptureNonces[paneIndex] = captureNonce;
@@ -881,11 +948,14 @@ class WebViewCoordinator extends ChangeNotifier {
       _paneWasOnLoginPage[paneIndex] = false;
       _pendingRunSettingsSyncOnLoad[paneIndex] = false;
       final current = _paneStates[paneIndex];
-      final changed = current.isWebLoading || current.currentUrl.isNotEmpty;
+      final clearStatus = !current.isApiGenerating && current.lastStatusMessage != null;
+      final changed =
+          current.isWebLoading || current.currentUrl.isNotEmpty || clearStatus;
       if (changed) {
         _paneStates[paneIndex] = current.copyWith(
           isWebLoading: false,
           currentUrl: '',
+          clearLastStatusMessage: clearStatus,
         );
         if (notify) {
           _safeNotifyListeners();
@@ -975,8 +1045,10 @@ class WebViewCoordinator extends ChangeNotifier {
 
   bool _needsImageModelRedirectAfterLogin(int paneIndex, String url) {
     if (_webViewContentMode() != WebViewContentMode.image) return false;
-    final targetUri = Uri.tryParse(targetUrlForPane(paneIndex));
-    final currentUri = Uri.tryParse(url);
+    final targetUri = AppSettings.tryParseStrictHttpOrHttpsUri(
+      targetUrlForPane(paneIndex),
+    );
+    final currentUri = AppSettings.tryParseStrictHttpOrHttpsUri(url);
     if (targetUri == null || currentUri == null) return false;
     final desiredModel = targetUri.queryParameters['model'];
     if (desiredModel == null || desiredModel.isEmpty) return false;
@@ -999,6 +1071,7 @@ class WebViewCoordinator extends ChangeNotifier {
     }
     final controller = _webControllers[paneIndex];
     if (controller == null) return;
+    _paneNavigationSeq[paneIndex]++;
     _markPendingRunSettingsSync(paneIndex);
     try {
       await controller
@@ -1049,6 +1122,7 @@ class WebViewCoordinator extends ChangeNotifier {
       final controller = _webControllers[i];
       if (controller == null) continue;
       _paneWasOnLoginPage[i] = false;
+      _paneNavigationSeq[i]++;
       _markPendingRunSettingsSync(i);
       try {
         await controller
@@ -1096,7 +1170,10 @@ class WebViewCoordinator extends ChangeNotifier {
       );
       return;
     }
-    final targetPane = targetPanes.first;
+    final targetPane = targetPanes.firstWhere(
+      (i) => _webControllers[i] != null,
+      orElse: () => targetPanes.first,
+    );
     if (_webControllers[targetPane] == null) {
       _setGlobalNotice(
         '画面${targetPane + 1} が未初期化のため ${_settings().accountLabel(accountIndex)} のログイン画面を開けませんでした。',
@@ -1209,6 +1286,10 @@ class WebViewCoordinator extends ChangeNotifier {
 
   Future<bool> logoutAccount(int accountIndex) async {
     if (_isDisposed) return false;
+    if (accountIndex < 0 || accountIndex >= WebViewProfileManager.maxAccounts) {
+      _setGlobalNotice('無効なアカウント番号が指定されました。', notify: true);
+      return false;
+    }
     if (_rejectIfBroadcasting('ログアウトする操作')) return false;
     final cleared = await _profileManager.clearAccountCookies(accountIndex);
     if (_isDisposed) return false;
@@ -1240,6 +1321,12 @@ class WebViewCoordinator extends ChangeNotifier {
             _isBroadcasting() ||
             _isHeadlessBusy ||
             _mode() != WorkspaceMode.webview) {
+          if (!_isDisposed) {
+            _setGlobalNotice(
+              '$label からログアウトしましたが、他の操作が開始されたため一部の画面更新を中断しました。',
+              notify: true,
+            );
+          }
           return true;
         }
         final controller = _webControllers[paneIndex];
@@ -1252,6 +1339,12 @@ class WebViewCoordinator extends ChangeNotifier {
               _isBroadcasting() ||
               _isHeadlessBusy ||
               _mode() != WorkspaceMode.webview) {
+            if (!_isDisposed) {
+              _setGlobalNotice(
+                '$label からログアウトしましたが、他の操作が開始されたため一部の画面更新を中断しました。',
+                notify: true,
+              );
+            }
             return true;
           }
         }
@@ -1284,6 +1377,12 @@ class WebViewCoordinator extends ChangeNotifier {
           _isBroadcasting() ||
           _isHeadlessBusy ||
           _mode() != WorkspaceMode.webview) {
+        if (!_isDisposed) {
+          _setGlobalNotice(
+            '$label からログアウトしましたが、他の操作が開始されたため画面更新通知を省略しました。',
+            notify: true,
+          );
+        }
         return true;
       }
       if (navigatedPanes.isNotEmpty) {
@@ -1567,7 +1666,9 @@ class WebViewCoordinator extends ChangeNotifier {
           paneIndex,
           forceConfigUpdate: true,
         );
-        if (_isDisposed || !identical(_webControllers[paneIndex], controller)) {
+        if (!observerOk ||
+            _isDisposed ||
+            !identical(_webControllers[paneIndex], controller)) {
           return false;
         }
       }
@@ -1611,6 +1712,17 @@ class WebViewCoordinator extends ChangeNotifier {
         !identical(_webControllers[paneIndex], controller)) {
       return false;
     }
+    final postInstallRejection = await checkPaneOriginRejection(
+      paneIndex,
+      controller,
+    );
+    if (_isDisposed ||
+        postInstallRejection != null ||
+        _isBroadcasting() ||
+        _isHeadlessBusy ||
+        !identical(_webControllers[paneIndex], controller)) {
+      return false;
+    }
     await controller
         .evaluateJavascript(
           source:
@@ -1645,10 +1757,12 @@ class WebViewCoordinator extends ChangeNotifier {
       return false;
     }
     if (rejection != null) {
-      _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-        lastStatusMessage: rejection.manualCaptureMessage,
-      );
-      _safeNotifyListeners();
+      if (!_paneStates[paneIndex].isApiGenerating) {
+        _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
+          lastStatusMessage: rejection.manualCaptureMessage,
+        );
+        _safeNotifyListeners();
+      }
       return false;
     }
     try {
@@ -1662,9 +1776,11 @@ class WebViewCoordinator extends ChangeNotifier {
       _setGlobalNotice('画面${paneIndex + 1} の画像スキャンを実行しました。', notify: true);
       return true;
     } catch (e) {
-      if (!_isDisposed && identical(_webControllers[paneIndex], controller)) {
+      if (!_isDisposed &&
+          identical(_webControllers[paneIndex], controller) &&
+          !_paneStates[paneIndex].isApiGenerating) {
         _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-          lastStatusMessage: '画像スキャン失敗: $e',
+          lastStatusMessage: '画像スキャン失敗: ${sanitizeErrorForUi(e)}',
         );
         _safeNotifyListeners();
       }
@@ -1818,7 +1934,8 @@ class WebViewCoordinator extends ChangeNotifier {
     final (captureBatchRunSeq, captureBatchRound) = _headlessBatch
         .snapshotCaptureBatchToken();
 
-    const maxRawLength = ((_maxCapturedImageBytes * 4) ~/ 3) + 1024 * 1024;
+    // Allow generous line-wrapping overhead for 50MB MIME/PEM base64 payloads.
+    const maxRawLength = ((_maxCapturedImageBytes * 4) ~/ 3) + 4 * 1024 * 1024;
     if (base64Data.length > maxRawLength) {
       _setPaneStatusIfCaptureCurrent(
         paneIndex,
@@ -1938,6 +2055,12 @@ class WebViewCoordinator extends ChangeNotifier {
         return (ok: false, permanent: true);
       }
 
+      if (isAutoCapture &&
+          (!_effectiveAutoCapture() || _mode() != WorkspaceMode.webview)) {
+        return (ok: false, permanent: false);
+      }
+      if (captureEpoch != _sessionEpoch) return (ok: false, permanent: true);
+
       final sessionId = await _ensureWebviewSessionId();
       targetSessionId = sessionId;
       if (_isDisposed) return (ok: false, permanent: false);
@@ -1967,12 +2090,12 @@ class WebViewCoordinator extends ChangeNotifier {
       _library.recordSavedImage(
         sessionId,
         record,
-        promoteToLatest: isCurrentEpoch,
+        promoteToLatest: isCurrentEpoch && isCurrentPaneGen,
         notify: false,
       );
-      if (isCurrentEpoch) {
+      if (isCurrentEpoch && isCurrentPaneGen) {
         final currentPane = _paneStates[paneIndex];
-        if (isCurrentPaneGen && !currentPane.isApiGenerating) {
+        if (!currentPane.isApiGenerating) {
           _paneStates[paneIndex] = currentPane.copyWith(
             latestRecord: record,
             lastStatusMessage: '画像をライブラリに保存しました',
@@ -1986,7 +2109,10 @@ class WebViewCoordinator extends ChangeNotifier {
           capturedAt: DateTime.now(),
         );
       }
-      if (isCurrentEpoch && isAutoCapture && captureBatchRunSeq != null) {
+      if (isCurrentEpoch &&
+          isCurrentPaneGen &&
+          isAutoCapture &&
+          captureBatchRunSeq != null) {
         _headlessBatch.recordCapturedImage(
           paneIndex: paneIndex,
           captureRunSeq: captureBatchRunSeq,
@@ -2004,15 +2130,14 @@ class WebViewCoordinator extends ChangeNotifier {
       return (ok: true, permanent: false);
     } catch (e) {
       if (_isDisposed) return (ok: false, permanent: false);
-      final checkSessionId = targetSessionId ?? _activeSessionId;
-      if (checkSessionId != null &&
-          _library.isSessionDeleted(checkSessionId)) {
+      if (targetSessionId != null &&
+          _library.isSessionDeleted(targetSessionId)) {
         return (ok: true, permanent: false);
       }
       _setPaneStatusIfCaptureCurrent(
         paneIndex,
         capturePaneResetGen,
-        '画像保存エラー: $e',
+        '画像保存エラー: ${sanitizeErrorForUi(e)}',
       );
       return (ok: false, permanent: false);
     } finally {
@@ -2190,6 +2315,7 @@ class WebViewCoordinator extends ChangeNotifier {
         thinkingLevel: thinkingValue,
         aspectRatio: aspectRatioValue,
         readyTimeoutMs: _applyRunSettingsReadyTimeoutMs,
+        settingsEpoch: seq,
       );
       final asyncResult = await controller
           .callAsyncJavaScript(functionBody: functionBody)
@@ -2238,10 +2364,8 @@ class WebViewCoordinator extends ChangeNotifier {
         return false;
       }
 
-      final resultsRaw = report['results'];
-      final results = resultsRaw is Map
-          ? Map<String, dynamic>.from(resultsRaw)
-          : <String, dynamic>{};
+      final results =
+          _toStringKeyMapOrNull(report['results']) ?? <String, dynamic>{};
 
       var appliedCount = 0;
       var okCount = 0;
@@ -2260,7 +2384,8 @@ class WebViewCoordinator extends ChangeNotifier {
       }
 
       final success = okCount > 0 && failedCount == 0;
-      if (!silent || appliedCount > 0) {
+      if ((!silent || appliedCount > 0) &&
+          !_paneStates[paneIndex].isApiGenerating) {
         final msg = failedCount > 0
             ? '設定一部未反映 (反映:$okCount / 未反映:$failedCount)'
             : (okCount > 0 ? '設定同期OK' : '設定を反映できませんでした');
@@ -2271,6 +2396,9 @@ class WebViewCoordinator extends ChangeNotifier {
       }
       return success;
     } catch (e) {
+      if (e is TimeoutException) {
+        _abortRunSettingsBestEffort(paneIndex, controller, seq);
+      }
       if (_isDisposed ||
           _isBroadcasting() ||
           (!allowDuringHeadlessAutoBatch && _isHeadlessBusy) ||
@@ -2282,7 +2410,7 @@ class WebViewCoordinator extends ChangeNotifier {
       }
       if (!silent) {
         _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-          lastStatusMessage: '設定同期失敗: $e',
+          lastStatusMessage: '設定同期失敗: ${sanitizeErrorForUi(e)}',
         );
         _safeNotifyListeners();
       }
@@ -2389,20 +2517,63 @@ class WebViewCoordinator extends ChangeNotifier {
     required Future<void> Function() refreshLibraryAfterOperation,
     Map<int, String>? perPanePrompts,
   }) async {
+    final refsSnapshot = List<ReferenceImageItem>.of(_referenceImages());
+    if (refsSnapshot.isNotEmpty) {
+      try {
+        await ReferenceImageItem.validateMetadataList(
+          refsSnapshot,
+          maxSingleBytes: _maxSingleWebviewRefBytes,
+          maxTotalBytes: _maxTotalWebviewRefBytes,
+          singleLimitLabel: 'WebView 送信上限 (15MB)',
+          totalLimitLabel: 'WebView 送信上限 (30MB)',
+          isCancelled: () => _isDisposed,
+        );
+        if (_isDisposed) return;
+      } catch (e) {
+        if (_isDisposed) return;
+        _setGlobalNotice(
+          '参照画像の読み込みに失敗しました: ${sanitizeErrorForUi(e)}',
+          notify: true,
+        );
+        return;
+      }
+    }
+
     final seenTargets = <int>{};
     final validTargets = <int>[
       for (final paneIndex in targets)
         if (isValidPaneIndex(paneIndex) && seenTargets.add(paneIndex))
           paneIndex,
     ];
-    final refsSnapshot = List<ReferenceImageItem>.of(_referenceImages());
+    if (validTargets.isEmpty ||
+        validTargets.every((i) => _webControllers[i] == null)) {
+      var updated = false;
+      for (final paneIndex in validTargets) {
+        _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
+          lastStatusMessage: 'WebView 未初期化',
+        );
+        updated = true;
+      }
+      if (updated) _safeNotifyListeners();
+      final skipNote = validTargets.isNotEmpty
+          ? '（スキップ: ${validTargets.length} 画面）'
+          : '';
+      _setGlobalNotice(
+        'WebView ${validTargets.length} 画面中 0 画面へ送信しました（送信可能な AI Studio 画面がありません）。$skipNote',
+        notify: true,
+      );
+      return;
+    }
     final String? preEncodedFilesJson;
     try {
       preEncodedFilesJson = await _encodeReferenceFilesJson(refsSnapshot);
       if (_isDisposed) return;
     } catch (e) {
       if (_isDisposed) return;
-      _setGlobalNotice('参照画像の読み込みに失敗しました: $e', notify: true);
+      _setGlobalNotice(
+        '参照画像の読み込みに失敗しました: ${sanitizeErrorForUi(e)}',
+        notify: true,
+      );
       return;
     }
 
@@ -2537,9 +2708,17 @@ class WebViewCoordinator extends ChangeNotifier {
         }
 
         try {
-          await installObserverOnPane(paneIndex);
+          final observerOk = await installObserverOnPane(paneIndex);
           if (_isDisposed || !identical(_webControllers[paneIndex], controller)) {
             skippedCount++;
+            return;
+          }
+          if (!observerOk && _effectiveAutoCapture()) {
+            failedCount++;
+            _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
+              lastStatusMessage: '監視スクリプト準備失敗のため送信を中止しました',
+            );
+            _safeNotifyListeners();
             return;
           }
           final postInstallRejection = await checkPaneOriginRejection(
@@ -2592,7 +2771,21 @@ class WebViewCoordinator extends ChangeNotifier {
               controller
                   .evaluateJavascript(
                     source:
-                        'window.__aiStudioMultiAbortBroadcast?.($submitEpoch);',
+                        '(() => {'
+                        'if (typeof window.__aiStudioMultiAbortBroadcast !== "function") {'
+                        '  window.__aiStudioMultiAbortBroadcast = (epoch) => {'
+                        '    if (typeof epoch !== "number") return;'
+                        '    if (!(window.__aiStudioMultiAbortedEpochs instanceof Set)) {'
+                        '      window.__aiStudioMultiAbortedEpochs = new Set();'
+                        '    }'
+                        '    window.__aiStudioMultiAbortedEpochs.add(epoch);'
+                        '    if (typeof window.__aiStudioMultiBroadcastEpoch !== "number" || epoch > window.__aiStudioMultiBroadcastEpoch) {'
+                        '      window.__aiStudioMultiBroadcastEpoch = epoch;'
+                        '    }'
+                        '  };'
+                        '}'
+                        'window.__aiStudioMultiAbortBroadcast($submitEpoch);'
+                        '})();',
                   )
                   .timeout(const Duration(seconds: 5))
                   .then((_) {}, onError: (_) {}),
@@ -2625,7 +2818,16 @@ class WebViewCoordinator extends ChangeNotifier {
               statusMsg = '注入エラー: ${parsed['error']}';
             } else {
               final submitted = parsed['submitted'] == true;
-              final filesInjected = parsed['filesInjected'] ?? 0;
+              final filesInjected = (parsed['filesInjected'] as num?)?.toInt() ?? 0;
+              final filesPartial = parsed['filesPartial'] == true;
+              final filesUnverified = parsed['filesUnverified'] == true;
+              final dropDefaultPrevented = parsed['dropDefaultPrevented'];
+              final hasMissingRefs =
+                  refsSnapshot.isNotEmpty &&
+                  (filesPartial ||
+                      filesUnverified ||
+                      dropDefaultPrevented == false ||
+                      filesInjected < refsSnapshot.length);
               if (autoSubmit && !submitted) {
                 unsubmittedCount++;
                 final detail = parsed['submitDetail']?.toString();
@@ -2636,17 +2838,16 @@ class WebViewCoordinator extends ChangeNotifier {
                           : '入力OK / 未送信');
               } else {
                 successCount++;
+                final refWarn = hasMissingRefs
+                    ? ' ⚠️参照画像一部未反映($filesInjected/${refsSnapshot.length})'
+                    : '';
                 statusMsg = isRateLimited
-                    ? 'レート制限検知 (画像:$filesInjected / 送信:$submitted)'
-                    : '注入OK (画像:$filesInjected / 送信:$submitted)';
+                    ? 'レート制限検知 (画像:$filesInjected / 送信:$submitted)$refWarn'
+                    : '注入OK (画像:$filesInjected / 送信:$submitted)$refWarn';
               }
             }
           } else {
-            if (autoSubmit) {
-              unsubmittedCount++;
-            } else {
-              failedCount++;
-            }
+            failedCount++;
             statusMsg = '注入結果を取得できませんでした';
           }
           _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
@@ -2654,12 +2855,13 @@ class WebViewCoordinator extends ChangeNotifier {
           );
           _safeNotifyListeners();
         } catch (e) {
-          failedCount++;
           if (_isDisposed || !identical(_webControllers[paneIndex], controller)) {
+            skippedCount++;
             return;
           }
+          failedCount++;
           _paneStates[paneIndex] = _paneStates[paneIndex].copyWith(
-            lastStatusMessage: '実行失敗: $e',
+            lastStatusMessage: '実行失敗: ${sanitizeErrorForUi(e)}',
           );
           _safeNotifyListeners();
         }

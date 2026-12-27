@@ -55,12 +55,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   bool _pendingLocalFocusResetScheduled = false;
   bool _hasMountedWebview = false;
   bool _isExporting = false;
+  int _exportSeq = 0;
   late int _lastPromptRestoreSeq;
 
   @override
   void initState() {
     super.initState();
     _lastPromptRestoreSeq = widget.controller.promptRestoreSeq;
+    if (widget.controller.mode == WorkspaceMode.webview) {
+      _hasMountedWebview = true;
+    }
     if (_lastPromptRestoreSeq > 0 &&
         widget.controller.lastRestoredPrompt.isNotEmpty) {
       _promptController.text = widget.controller.lastRestoredPrompt;
@@ -82,7 +86,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     if (!identical(oldWidget.controller, widget.controller)) {
       oldWidget.controller.removeListener(_handlePromptRestoreSync);
       _isExporting = false;
-      _hasMountedWebview = false;
+      _exportSeq++;
+      _hasMountedWebview = widget.controller.mode == WorkspaceMode.webview;
       _lastPromptRestoreSeq = widget.controller.promptRestoreSeq;
       if (_lastPromptRestoreSeq > 0) {
         final restored = widget.controller.lastRestoredPrompt;
@@ -99,6 +104,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   void _handlePromptRestoreSync() {
     if (!mounted) return;
+    if (widget.controller.mode == WorkspaceMode.webview &&
+        !_hasMountedWebview) {
+      setState(() => _hasMountedWebview = true);
+    }
     final nextSeq = widget.controller.promptRestoreSeq;
     if (nextSeq != _lastPromptRestoreSeq) {
       _lastPromptRestoreSeq = nextSeq;
@@ -188,22 +197,52 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   void _openSessionCompare(String sessionId) {
     if (_isOpeningCompare) return;
     _isOpeningCompare = true;
-    safeUnawaited(
-      Navigator.of(context)
-          .push<void>(
-            MaterialPageRoute<void>(
-              builder: (_) => SynchronizedCompareView(
-                sessionId: sessionId,
-                controller: widget.controller,
-                pickDirectoryOverride: widget.pickDirectoryOverride,
-                safWriterOverride: widget.safWriterOverride,
+    try {
+      safeUnawaited(
+        Navigator.of(context)
+            .push<void>(
+              MaterialPageRoute<void>(
+                builder: (_) => SynchronizedCompareView(
+                  sessionId: sessionId,
+                  controller: widget.controller,
+                  pickDirectoryOverride: widget.pickDirectoryOverride,
+                  safWriterOverride: widget.safWriterOverride,
+                ),
               ),
-            ),
-          )
-          .whenComplete(() {
-            _isOpeningCompare = false;
-          }),
+            )
+            .whenComplete(() {
+              _isOpeningCompare = false;
+            }),
+      );
+    } catch (_) {
+      _isOpeningCompare = false;
+      rethrow;
+    }
+  }
+
+  Future<bool> _confirmLogoutAccount(
+    WorkspaceController ctrl,
+    int accountIndex,
+  ) async {
+    final label = ctrl.settings.accountLabel(accountIndex);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('アカウントからログアウト'),
+        content: Text('$label の Cookie を削除してログアウトしますか？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('ログアウト'),
+          ),
+        ],
+      ),
     );
+    return confirmed == true;
   }
 
   void _openLatestSessionCompare() {
@@ -233,11 +272,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       enabled: !_isExporting,
       tooltip: '最新画像をダウンロード',
       onSelected: (value) async {
-        if (!mounted || !identical(widget.controller, ctrl)) return;
-        final targetController = ctrl;
-        final currentSession =
-            targetController.findSessionById(latest.id) ??
-            targetController.latestSession;
+        final targetController = widget.controller;
+        if (!mounted || !identical(targetController, ctrl)) return;
+        final currentSession = targetController.findSessionById(latest.id);
         if (currentSession == null || currentSession.images.isEmpty) {
           ScaffoldMessenger.maybeOf(context)?.showSnackBar(
             const SnackBar(content: Text('対象のセッションが見つからないか、削除されました。')),
@@ -249,6 +286,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           return;
         }
         if (_isExporting) return;
+        final exportSeq = ++_exportSeq;
         setState(() => _isExporting = true);
         try {
           if (value == 'single') {
@@ -281,10 +319,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           }
         } finally {
           if (mounted) {
-            if (identical(widget.controller, targetController)) {
+            if (exportSeq == _exportSeq &&
+                identical(widget.controller, targetController)) {
               setState(() => _isExporting = false);
             }
-          } else {
+          } else if (exportSeq == _exportSeq) {
             _isExporting = false;
           }
         }
@@ -386,25 +425,23 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             !HardwareKeyboard.instance.isShiftPressed &&
             !HardwareKeyboard.instance.isMetaPressed &&
             event.logicalKey == LogicalKeyboardKey.keyV &&
-            !ctrl.isAnyBatchOrBroadcastRunning &&
+            !widget.controller.isInteractionBusy &&
             (ModalRoute.of(context)?.isCurrent ?? true) &&
             !_isTextOrWebViewFocused()) {
           safeUnawaited(
             runGuardedUiAction(
               context,
-              () => ctrl.pasteReferenceImagesFromClipboard(),
+              () => widget.controller.pasteReferenceImagesFromClipboard(),
               errorPrefix: 'クリップボード貼り付けに失敗しました',
             ),
           );
+          return KeyEventResult.handled;
         }
         return KeyEventResult.ignored;
       },
       child: ListenableBuilder(
         listenable: ctrl,
         builder: (context, _) {
-          if (ctrl.mode == WorkspaceMode.webview && !_hasMountedWebview) {
-            _hasMountedWebview = true;
-          }
           final usesCompactTabbedBar =
               isCompactWidth &&
               (ctrl.isHeadlessActive || !ctrl.forceGridOnCompact);
@@ -749,8 +786,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             final accountMode = ctrl.settings.webViewAccountMode;
             final isMultiAccount = accountMode.isMultiAccount;
             final accountCount = accountMode.maxAccountCount;
-            final isBusy = ctrl.isAnyBatchOrBroadcastRunning;
-            final isLayoutBusy = isBusy || ctrl.hasActiveApiGeneration;
+            final isBusy = ctrl.isInteractionBusy;
+            final isLayoutBusy = isBusy;
 
             void popSheetSafely() {
               if (sheetContext.mounted &&
@@ -1003,10 +1040,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             OutlinedButton(
                               onPressed: isBusy
                                   ? null
-                                  : () => runSheetAction(
-                                      () => ctrl.logoutAccount(acct),
-                                      errorPrefix: 'アカウント操作に失敗しました',
-                                    ),
+                                  : () {
+                                      final targetCtrl = widget.controller;
+                                      final targetAcct = acct;
+                                      runSheetAction(
+                                        () async {
+                                          if (!await _confirmLogoutAccount(
+                                            targetCtrl,
+                                            targetAcct,
+                                          )) {
+                                            return;
+                                          }
+                                          if (!mounted ||
+                                              !identical(
+                                                widget.controller,
+                                                targetCtrl,
+                                              )) {
+                                            return;
+                                          }
+                                          await targetCtrl.logoutAccount(
+                                            targetAcct,
+                                          );
+                                        },
+                                        errorPrefix: 'アカウント操作に失敗しました',
+                                      );
+                                    },
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -1295,7 +1353,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         } else if (value.startsWith('logout_')) {
           final acct = int.tryParse(value.substring(7));
           if (acct == null) return;
-          action = () => ctrl.logoutAccount(acct);
+          final targetCtrl = widget.controller;
+          action = () async {
+            if (!await _confirmLogoutAccount(targetCtrl, acct)) return;
+            if (!mounted || !identical(widget.controller, targetCtrl)) return;
+            await targetCtrl.logoutAccount(acct);
+          };
         } else {
           return;
         }
@@ -1480,7 +1543,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         edgeToEdge: true,
       ),
     );
-    final isBusy = ctrl.isAnyBatchOrBroadcastRunning;
+    final isBusy = ctrl.isInteractionBusy;
 
     return Column(
       children: [
@@ -1810,7 +1873,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final target = ctrl.headlessAutoBatchTargetCount;
     final generated = ctrl.headlessAutoBatchGeneratedCount;
     final round = ctrl.headlessAutoBatchRound;
-    final busyOther = ctrl.isAnyBatchOrBroadcastRunning;
+    final busyOther = ctrl.isInteractionBusy;
 
     return Container(
       key: const ValueKey('headless_auto_batch_bar'),

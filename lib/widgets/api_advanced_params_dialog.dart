@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/workspace_controller.dart';
 import '../models/app_settings.dart';
+import '../utils/text_utils.dart';
 
 /// Shows a dialog to edit Gemini API advanced parameters (`systemInstruction`
 /// and `temperature`).
@@ -29,6 +31,8 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
   late final TextEditingController _systemCtrl;
   late bool _useCustomTemp;
   late double _temperature;
+  late final double? _initialTemperature;
+  bool _temperatureChanged = false;
   bool _isSaving = false;
   String? _errorText;
 
@@ -37,6 +41,7 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
     super.initState();
     final settings = widget.controller.settings;
     _systemCtrl = TextEditingController(text: settings.apiSystemInstruction);
+    _initialTemperature = settings.apiTemperature;
     _useCustomTemp = settings.apiTemperature != null;
     final rawTemp = settings.apiTemperature;
     final clampedTemp = (rawTemp != null && rawTemp.isFinite)
@@ -56,6 +61,13 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
     required double? temperature,
   }) async {
     if (_isSaving) return;
+    if (systemInstruction.length > AppSettings.maxApiSystemInstructionLength) {
+      setState(
+        () => _errorText =
+            'System Instruction は ${AppSettings.maxApiSystemInstructionLength} UTF-16 文字以内で入力してください（現在 ${systemInstruction.length} 文字）。',
+      );
+      return;
+    }
     if (widget.controller.isAnyBatchOrBroadcastRunning ||
         widget.controller.hasActiveApiGeneration) {
       setState(
@@ -74,6 +86,7 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
           clearApiTemperature: temperature == null,
           apiTemperature: temperature,
         ),
+        blockWhileRunning: true,
       );
       if (!mounted) return;
       final messenger = ScaffoldMessenger.maybeOf(context);
@@ -85,7 +98,7 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
       if (!mounted) return;
       setState(() {
         _isSaving = false;
-        _errorText = '詳細パラメータの保存に失敗しました: $e';
+        _errorText = '詳細パラメータの保存に失敗しました: ${sanitizeErrorForUi(e)}';
       });
     }
   }
@@ -116,6 +129,7 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
                   controller: _systemCtrl,
                   enabled: !_isSaving,
                   maxLength: AppSettings.maxApiSystemInstructionLength,
+                  maxLengthEnforcement: MaxLengthEnforcement.none,
                   minLines: 3,
                   maxLines: 6,
                   decoration: const InputDecoration(
@@ -132,13 +146,16 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
                   title: const Text('Temperature を手動指定'),
                   subtitle: Text(
                     _useCustomTemp
-                        ? '指定値: ${_temperature.toStringAsFixed(1)}（低いほど安定的、高いほど多様）'
+                        ? '指定値: ${(!_temperatureChanged && _initialTemperature != null ? _initialTemperature : _temperature).toStringAsFixed(!_temperatureChanged && _initialTemperature != null && (_initialTemperature * 10) % 1 != 0 ? 2 : 1)}（低いほど安定的、高いほど多様）'
                         : '未指定（モデル既定値を使用）',
                   ),
                   value: _useCustomTemp,
                   onChanged: _isSaving
                       ? null
-                      : (v) => setState(() => _useCustomTemp = v),
+                      : (v) => setState(() {
+                          _useCustomTemp = v;
+                          _temperatureChanged = v && _initialTemperature == null;
+                        }),
                 ),
                 if (_useCustomTemp)
                   Slider(
@@ -150,11 +167,10 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
                     label: _temperature.toStringAsFixed(1),
                     onChanged: _isSaving
                         ? null
-                        : (v) => setState(
-                            () => _temperature = double.parse(
-                              v.toStringAsFixed(1),
-                            ),
-                          ),
+                        : (v) => setState(() {
+                            _temperatureChanged = true;
+                            _temperature = double.parse(v.toStringAsFixed(1));
+                          }),
                   ),
                 if (_errorText != null) ...[
                   const SizedBox(height: 8),
@@ -186,7 +202,11 @@ class _ApiAdvancedParamsDialogState extends State<_ApiAdvancedParamsDialog> {
                 ? null
                 : () => _apply(
                     systemInstruction: _systemCtrl.text.trim(),
-                    temperature: _useCustomTemp ? _temperature : null,
+                    temperature: _useCustomTemp
+                        ? ((!_temperatureChanged && _initialTemperature != null)
+                              ? _initialTemperature
+                              : _temperature)
+                        : null,
                   ),
             child: const Text('保存'),
           ),

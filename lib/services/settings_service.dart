@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/app_settings.dart';
+import '../utils/text_utils.dart';
 
 abstract interface class SecureStorage {
   Future<String?> read({required String key});
@@ -61,9 +61,7 @@ class SettingsService {
   SettingsService({SecureStorage? secureStorage})
     : _secureStorage =
           secureStorage ??
-          ((!kReleaseMode &&
-                  !kIsWeb &&
-                  Platform.environment.containsKey('FLUTTER_TEST'))
+          (isFlutterTestEnvironment
               ? InMemorySecureStorage()
               : const FlutterSecureStorageAdapter());
 
@@ -188,6 +186,20 @@ class SettingsService {
 
     if ((secureApiKey == null || secureApiKey.trim().isEmpty) &&
         trimmedLegacy.isNotEmpty) {
+      if (!AppSettings.isValidApiKey(trimmedLegacy)) {
+        debugPrint(
+          'SettingsService: dropped format-invalid legacy API key during migration',
+        );
+        try {
+          await prefs.remove(_kGeminiApiKey);
+        } catch (e) {
+          debugPrint(
+            'SettingsService: failed to remove invalid legacy API key '
+            '(${e.runtimeType})',
+          );
+        }
+        return '';
+      }
       try {
         await _secureStorage.write(key: _kGeminiApiKey, value: trimmedLegacy);
         final removed = await prefs.remove(_kGeminiApiKey);
@@ -503,6 +515,16 @@ class SettingsService {
       for (final key in _snapshotPrefKeys) key: prefs.get(key),
     };
     final previousApiKey = await _readApiKeyForRollback();
+    // Fail fast before touching SharedPreferences when the secure-storage
+    // precondition already prevents altering the stored API key.
+    if (trimmedApiKey.isEmpty &&
+        !clearApiKey &&
+        !_lastSecureReadFailed &&
+        !previousApiKey.known) {
+      throw StateError(
+        'セキュアストレージの状態を確認できないため API キーを変更できませんでした。',
+      );
+    }
 
     final targetPrefEntries = <MapEntry<String, Object?>>[
       MapEntry(_kDefaultMode, settings.defaultMode.name),
@@ -636,10 +658,6 @@ class SettingsService {
           await _secureStorage.delete(key: _kGeminiApiKey);
           _lastSecureReadFailed = false;
           secureStorageMutated = true;
-        } else if (!_lastSecureReadFailed && !previousApiKey.known) {
-          throw StateError(
-            'セキュアストレージの状態を確認できないため API キーを変更できませんでした。',
-          );
         }
       } else {
         await _secureStorage.write(key: _kGeminiApiKey, value: trimmedApiKey);

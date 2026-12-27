@@ -17,6 +17,10 @@ class ReviewActionButtons extends StatelessWidget {
     this.onAddToReference,
     this.onCopyOrShare,
     this.onDownload,
+    this.downloadEnabled = true,
+    this.isDownloading = false,
+    this.reviewEnabled = true,
+    this.isUpdatingReview = false,
     this.usesShareSheet = false,
     this.onRegenerate,
     this.regenerateEnabled = true,
@@ -33,6 +37,10 @@ class ReviewActionButtons extends StatelessWidget {
   final VoidCallback? onAddToReference;
   final VoidCallback? onCopyOrShare;
   final VoidCallback? onDownload;
+  final bool downloadEnabled;
+  final bool isDownloading;
+  final bool reviewEnabled;
+  final bool isUpdatingReview;
   final bool usesShareSheet;
   final VoidCallback? onRegenerate;
   final bool regenerateEnabled;
@@ -42,6 +50,7 @@ class ReviewActionButtons extends StatelessWidget {
 
   bool get _isPicked => record.status == ReviewStatus.picked;
   bool get _isRejected => record.status == ReviewStatus.rejected;
+  bool get _canDownload => onDownload != null && downloadEnabled && !isDownloading;
 
   String get _copyOrShareLabel =>
       usesShareSheet ? '画像を共有' : 'クリップボードにコピー';
@@ -49,11 +58,11 @@ class ReviewActionButtons extends StatelessWidget {
       usesShareSheet ? Icons.share_outlined : Icons.content_copy_outlined;
 
   void _handleMenuSelection(String value) {
-    if (value == 'picked') {
+    if (value == 'picked' && reviewEnabled && !isUpdatingReview) {
       onTogglePicked();
-    } else if (value == 'rejected') {
+    } else if (value == 'rejected' && reviewEnabled && !isUpdatingReview) {
       onToggleRejected();
-    } else if (value == 'favorite') {
+    } else if (value == 'favorite' && reviewEnabled && !isUpdatingReview) {
       onToggleFavorite();
     } else if (value == 'note') {
       onEditNote?.call();
@@ -61,7 +70,7 @@ class ReviewActionButtons extends StatelessWidget {
       onAddToReference?.call();
     } else if (value == 'copy_or_share') {
       onCopyOrShare?.call();
-    } else if (value == 'download') {
+    } else if (value == 'download' && _canDownload) {
       onDownload?.call();
     } else if (value == 'regenerate' && regenerateEnabled) {
       onRegenerate?.call();
@@ -76,14 +85,16 @@ class ReviewActionButtons extends StatelessWidget {
     final favoriteColor = isDark
         ? Colors.amber.shade300
         : const Color(0xFF9A5B00);
+    final allowReview = reviewEnabled && !isUpdatingReview;
     if (compact) {
       return PopupMenuButton<String>(
-        tooltip: '画像の操作',
+        tooltip: record.note.isNotEmpty ? '画像の操作（メモあり）' : '画像の操作',
         padding: EdgeInsets.zero,
         onSelected: _handleMenuSelection,
         itemBuilder: (context) => [
           PopupMenuItem(
             value: 'picked',
+            enabled: allowReview,
             child: Row(
               children: [
                 Icon(
@@ -92,12 +103,18 @@ class ReviewActionButtons extends StatelessWidget {
                   color: _isPicked ? pickedColor : null,
                 ),
                 const SizedBox(width: 8),
-                Text(_isPicked ? '採用解除' : '採用'),
+                Flexible(
+                  child: Text(
+                    _isPicked ? '採用解除' : '採用',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ],
             ),
           ),
           PopupMenuItem(
             value: 'rejected',
+            enabled: allowReview,
             child: Row(
               children: [
                 Icon(
@@ -106,12 +123,18 @@ class ReviewActionButtons extends StatelessWidget {
                   color: _isRejected ? theme.colorScheme.error : null,
                 ),
                 const SizedBox(width: 8),
-                Text(_isRejected ? '却下解除' : '却下'),
+                Flexible(
+                  child: Text(
+                    _isRejected ? '却下解除' : '却下',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ],
             ),
           ),
           PopupMenuItem(
             value: 'favorite',
+            enabled: allowReview,
             child: Row(
               children: [
                 Icon(
@@ -120,18 +143,33 @@ class ReviewActionButtons extends StatelessWidget {
                   color: record.isFavorite ? favoriteColor : null,
                 ),
                 const SizedBox(width: 8),
-                Text(record.isFavorite ? 'お気に入り解除' : 'お気に入り'),
+                Flexible(
+                  child: Text(
+                    record.isFavorite ? 'お気に入り解除' : 'お気に入り',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ],
             ),
           ),
           if (onEditNote != null)
-            const PopupMenuItem(
+            PopupMenuItem(
               value: 'note',
               child: Row(
                 children: [
-                  Icon(Icons.edit_note, size: 18),
-                  SizedBox(width: 8),
-                  Text('メモを編集'),
+                  Icon(
+                    record.note.isNotEmpty
+                        ? Icons.sticky_note_2
+                        : Icons.edit_note,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      record.note.isNotEmpty ? 'メモを編集（入力済）' : 'メモを編集',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -142,7 +180,12 @@ class ReviewActionButtons extends StatelessWidget {
                 children: [
                   Icon(Icons.add_photo_alternate_outlined, size: 18),
                   SizedBox(width: 8),
-                  Text('参照画像に追加'),
+                  Flexible(
+                    child: Text(
+                      '参照画像に追加',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -153,18 +196,36 @@ class ReviewActionButtons extends StatelessWidget {
                 children: [
                   Icon(_copyOrShareIcon, size: 18),
                   const SizedBox(width: 8),
-                  Text(_copyOrShareLabel),
+                  Flexible(
+                    child: Text(
+                      _copyOrShareLabel,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ],
               ),
             ),
           if (onDownload != null)
-            const PopupMenuItem(
+            PopupMenuItem(
               value: 'download',
+              enabled: _canDownload,
               child: Row(
                 children: [
-                  Icon(Icons.download_outlined, size: 18),
-                  SizedBox(width: 8),
-                  Text('画像をダウンロード'),
+                  if (isDownloading)
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  else
+                    const Icon(Icons.download_outlined, size: 18),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      isDownloading ? 'ダウンロード中...' : '画像をダウンロード',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -176,15 +237,45 @@ class ReviewActionButtons extends StatelessWidget {
                 children: [
                   const Icon(Icons.refresh, size: 18),
                   const SizedBox(width: 8),
-                  Text(regenerateTooltip),
+                  Flexible(
+                    child: Text(
+                      regenerateTooltip,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ],
               ),
             ),
         ],
-        child: const SizedBox(
+        child: SizedBox(
           width: 32,
           height: 32,
-          child: Icon(Icons.more_horiz, size: 18),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              if (isUpdatingReview || isDownloading)
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                const Icon(Icons.more_horiz, size: 18),
+              if (record.note.isNotEmpty)
+                Positioned(
+                  right: 5,
+                  top: 6,
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.primary,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       );
     }
@@ -196,23 +287,23 @@ class ReviewActionButtons extends StatelessWidget {
           tooltip: _isPicked ? '採用解除' : '採用',
           icon: _isPicked ? Icons.check_circle : Icons.check_circle_outline,
           color: _isPicked ? pickedColor : null,
-          onPressed: onTogglePicked,
+          onPressed: allowReview ? onTogglePicked : null,
         ),
         _IconAction(
           tooltip: _isRejected ? '却下解除' : '却下',
           icon: _isRejected ? Icons.cancel : Icons.cancel_outlined,
           color: _isRejected ? theme.colorScheme.error : null,
-          onPressed: onToggleRejected,
+          onPressed: allowReview ? onToggleRejected : null,
         ),
         _IconAction(
           tooltip: record.isFavorite ? 'お気に入り解除' : 'お気に入り',
           icon: record.isFavorite ? Icons.star : Icons.star_border,
           color: record.isFavorite ? favoriteColor : null,
-          onPressed: onToggleFavorite,
+          onPressed: allowReview ? onToggleFavorite : null,
         ),
         if (onEditNote != null)
           _IconAction(
-            tooltip: 'メモ',
+            tooltip: record.note.isNotEmpty ? 'メモ（入力済）' : 'メモ',
             icon: record.note.isNotEmpty
                 ? Icons.sticky_note_2
                 : Icons.sticky_note_2_outlined,
@@ -232,9 +323,10 @@ class ReviewActionButtons extends StatelessWidget {
           ),
         if (!foldUtilityActions && onDownload != null)
           _IconAction(
-            tooltip: '画像をダウンロード',
+            tooltip: isDownloading ? 'ダウンロード中...' : '画像をダウンロード',
             icon: Icons.download_outlined,
-            onPressed: onDownload!,
+            isBusy: isDownloading,
+            onPressed: _canDownload ? onDownload : null,
           ),
         if (onRegenerate != null)
           _IconAction(
@@ -258,7 +350,12 @@ class ReviewActionButtons extends StatelessWidget {
                     children: [
                       Icon(Icons.add_photo_alternate_outlined, size: 18),
                       SizedBox(width: 8),
-                      Text('参照画像に追加'),
+                      Flexible(
+                        child: Text(
+                          '参照画像に追加',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -269,25 +366,43 @@ class ReviewActionButtons extends StatelessWidget {
                     children: [
                       Icon(_copyOrShareIcon, size: 18),
                       const SizedBox(width: 8),
-                      Text(_copyOrShareLabel),
+                      Flexible(
+                        child: Text(
+                          _copyOrShareLabel,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ],
                   ),
                 ),
               if (onDownload != null)
-                const PopupMenuItem(
+                PopupMenuItem(
                   value: 'download',
+                  enabled: _canDownload,
                   child: Row(
                     children: [
-                      Icon(Icons.download_outlined, size: 18),
-                      SizedBox(width: 8),
-                      Text('画像をダウンロード'),
+                      if (isDownloading)
+                        const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        const Icon(Icons.download_outlined, size: 18),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          isDownloading ? 'ダウンロード中...' : '画像をダウンロード',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ],
                   ),
                 ),
             ],
             child: const SizedBox(
               width: 28,
-              height: 28,
+              height: 32,
               child: Icon(Icons.more_vert, size: 18),
             ),
           ),
@@ -302,12 +417,14 @@ class _IconAction extends StatelessWidget {
     required this.icon,
     required this.onPressed,
     this.color,
+    this.isBusy = false,
   });
 
   final String tooltip;
   final IconData icon;
   final VoidCallback? onPressed;
   final Color? color;
+  final bool isBusy;
 
   @override
   Widget build(BuildContext context) {
@@ -316,12 +433,18 @@ class _IconAction extends StatelessWidget {
       iconSize: 18,
       padding: EdgeInsets.zero,
       visualDensity: VisualDensity.compact,
-      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+      constraints: const BoxConstraints(minWidth: 28, minHeight: 32),
       style: IconButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
       color: color,
-      icon: Icon(icon),
+      icon: isBusy
+          ? const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(icon),
       onPressed: onPressed,
     );
   }

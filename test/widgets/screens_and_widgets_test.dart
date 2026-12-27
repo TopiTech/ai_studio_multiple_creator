@@ -3848,6 +3848,9 @@ void main() {
 
         // Delete the only 'Anime' template via its delete icon inside the sheet.
         await tester.tap(find.byTooltip('削除').first);
+        await tester.pumpAndSettle();
+        expect(find.text('テンプレートを削除'), findsOneWidget);
+        await tester.tap(find.widgetWithText(FilledButton, '削除'));
         for (var i = 0; i < 40 && controller.promptTemplates.length > 1; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),

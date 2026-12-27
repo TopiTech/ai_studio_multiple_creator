@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -37,6 +38,9 @@ class ImageMediaUtils {
   static const Set<String> _heifContainerBrands = {'mif1', 'msf1'};
   static const Set<String> _avifBrands = {'avif', 'avis'};
   static const Set<int> _validBmpDibHeaderSizes = {12, 40, 52, 56, 108, 124};
+
+  static String? tryNormalizeAllowedRasterMime(String? raw) =>
+      _normalizeAllowedRasterMimeOrNull(raw);
 
   static String? _normalizeAllowedRasterMimeOrNull(String? raw) {
     if (raw == null) return null;
@@ -167,14 +171,49 @@ class ImageMediaUtils {
     return null;
   }
 
+  static Set<String> _detectCompatibleBmffMimes(Uint8List bytes) {
+    final result = <String>{};
+    if (bytes.length < 12 || !_isAsciiFourCC(bytes, 4, 'ftyp')) return result;
+    final boxSize = (bytes[0] << 24) |
+        (bytes[1] << 16) |
+        (bytes[2] << 8) |
+        bytes[3];
+    final majorBrand = _readAsciiFourCC(bytes, 8);
+    if (_heicBrands.contains(majorBrand)) result.add('image/heic');
+    if (_avifBrands.contains(majorBrand)) result.add('image/avif');
+    if (_heifContainerBrands.contains(majorBrand)) {
+      result.add('image/heif');
+      if (boxSize <= 0 || boxSize >= 16) {
+        final limit = boxSize >= 16 && boxSize < bytes.length
+            ? (boxSize < 64 ? boxSize : 64)
+            : (bytes.length < 64 ? bytes.length : 64);
+        for (var offset = 16; offset + 4 <= limit; offset += 4) {
+          final compat = _readAsciiFourCC(bytes, offset);
+          if (_heicBrands.contains(compat)) result.add('image/heic');
+          if (_avifBrands.contains(compat)) result.add('image/avif');
+        }
+      }
+    }
+    return result;
+  }
+
   /// Returns `true` when [bytes] match a supported raster signature compatible
-  /// with [declaredMime]. `image/heic` and `image/heif` are treated as compatible.
+  /// with [declaredMime]. `image/heic` and `image/heif` are treated as compatible,
+  /// and dual-brand ISO BMFF (`heic` + `avif`) containers match either brand.
   static bool isMatchingRasterMime(String declaredMime, Uint8List bytes) {
     final normalized = _normalizeAllowedRasterMimeOrNull(declaredMime);
     if (normalized == null) return false;
     final detected = detectImageMimeFromBytes(bytes);
     if (detected == null) return false;
     if (normalized == detected) return true;
+    final bmffMimes = _detectCompatibleBmffMimes(bytes);
+    if (bmffMimes.isNotEmpty) {
+      if (bmffMimes.contains(normalized)) return true;
+      if ((normalized == 'image/heic' && bmffMimes.contains('image/heif')) ||
+          (normalized == 'image/heif' && bmffMimes.contains('image/heic'))) {
+        return true;
+      }
+    }
     return (normalized == 'image/heic' && detected == 'image/heif') ||
         (normalized == 'image/heif' && detected == 'image/heic');
   }
@@ -213,9 +252,8 @@ class ImageMediaUtils {
       final header = trimmed.substring(5, commaIdx).trim();
       final parts = header.split(';');
       final mediaType = parts.first.trim();
-      final hasBase64Token = parts
-          .skip(1)
-          .any((part) => part.trim().toLowerCase() == 'base64');
+      final hasBase64Token =
+          parts.length >= 2 && parts.last.trim().toLowerCase() == 'base64';
       if (!hasBase64Token) return null;
       headerMime = _normalizeAllowedRasterMimeOrNull(mediaType);
       if (headerMime == null) return null;
@@ -287,7 +325,15 @@ class ImageMediaUtils {
   };
 
   static String _normalizedExtension(String filePath) {
-    final cleaned = filePath.trimRight().replaceFirst(_trailingDotsOrSpaces, '');
+    var cleaned = filePath.trimRight().replaceFirst(_trailingDotsOrSpaces, '');
+    // Strip Windows Alternate Data Stream suffix (e.g. "file.svg::$DATA") from basename.
+    final sepIdx = cleaned.lastIndexOf(RegExp(r'[/\\]'));
+    final baseStart = sepIdx == -1 ? 0 : sepIdx + 1;
+    final adsColon = cleaned.indexOf(':', baseStart);
+    if (adsColon > baseStart) {
+      cleaned = cleaned.substring(0, adsColon);
+    }
+    cleaned = cleaned.replaceFirst(_trailingDotsOrSpaces, '');
     return p.extension(cleaned).toLowerCase();
   }
 
@@ -296,9 +342,10 @@ class ImageMediaUtils {
     return supportedImageExtensions.contains(ext);
   }
 
-  static String inferMimeTypeFromPath(String filePath) {
+  static String? tryInferMimeTypeFromPath(String filePath) {
     final ext = _normalizedExtension(filePath);
     return switch (ext) {
+      '.png' => 'image/png',
       '.jpg' || '.jpeg' || '.jpe' || '.jfif' => 'image/jpeg',
       '.webp' => 'image/webp',
       '.gif' => 'image/gif',
@@ -307,9 +354,12 @@ class ImageMediaUtils {
       '.heif' => 'image/heif',
       '.avif' => 'image/avif',
       '.tif' || '.tiff' => 'image/tiff',
-      _ => 'image/png',
+      _ => null,
     };
   }
+
+  static String inferMimeTypeFromPath(String filePath) =>
+      tryInferMimeTypeFromPath(filePath) ?? 'image/png';
 }
 
 enum ReviewStatus {
@@ -354,6 +404,20 @@ class ReferenceImageItem {
     );
   }
 
+  /// Strict variant that returns `null` instead of silently coercing an
+  /// unsupported MIME type or unknown extension to `image/png`.
+  String? get strictResolvedMimeType {
+    final raw = mimeType.trim().toLowerCase();
+    if (raw.isNotEmpty && raw.startsWith('image/')) {
+      return ImageMediaUtils.tryNormalizeAllowedRasterMime(raw);
+    }
+    final candidatePath =
+        ImageMediaUtils._normalizedExtension(filePath).isNotEmpty
+            ? filePath
+            : fileName;
+    return ImageMediaUtils.tryInferMimeTypeFromPath(candidatePath);
+  }
+
   /// Returns a sanitized image MIME type with extension fallback when
   /// [mimeType] is blank.
   String get effectiveMimeType =>
@@ -364,6 +428,18 @@ class ReferenceImageItem {
   Future<int> length() => File(filePath).length();
 
   Future<Uint8List> readBytes() => File(filePath).readAsBytes();
+
+  Future<Uint8List> _readBytesBounded(int maxBytes) async {
+    final file = File(filePath);
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in file.openRead()) {
+      if (builder.length + chunk.length > maxBytes) {
+        throw _BoundedReadLimitExceeded();
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
 
   Future<String> readBase64() async {
     final bytes = await readBytes();
@@ -397,6 +473,24 @@ class ReferenceImageItem {
         throw FormatException(
           'SVG は参照画像として使用できません: ${ref.fileName}',
         );
+      }
+      final rawMime = ref.mimeType.trim().toLowerCase();
+      if (rawMime.isNotEmpty && rawMime.startsWith('image/')) {
+        if (ImageMediaUtils.tryNormalizeAllowedRasterMime(rawMime) == null) {
+          throw FormatException(
+            '未対応の画像 MIME 形式です ($rawMime): ${ref.fileName}',
+          );
+        }
+      } else {
+        final hasSupportedExt =
+            (lowerPathExt.isNotEmpty &&
+                ImageMediaUtils.supportedImageExtensions.contains(lowerPathExt)) ||
+            (lowerNameExt.isNotEmpty &&
+                ImageMediaUtils.supportedImageExtensions.contains(lowerNameExt));
+        final hasAnyExt = lowerPathExt.isNotEmpty || lowerNameExt.isNotEmpty;
+        if (hasAnyExt && !hasSupportedExt) {
+          throw FormatException('未対応の画像ファイル形式です: ${ref.fileName}');
+        }
       }
       final int declaredLength;
       try {
@@ -450,8 +544,20 @@ class ReferenceImageItem {
     for (final ref in items) {
       if (isCancelled?.call() ?? false) return const [];
       final Uint8List bytes;
+      final remainingTotal = maxTotalBytes - totalBytes;
+      final readCap = remainingTotal < maxSingleBytes
+          ? (remainingTotal < 0 ? 0 : remainingTotal)
+          : maxSingleBytes;
       try {
-        bytes = await ref.readBytes();
+        // Guard against TOCTOU file growth between metadata check and read.
+        bytes = await ref._readBytesBounded(readCap);
+      } on _BoundedReadLimitExceeded {
+        if (remainingTotal < maxSingleBytes) {
+          throw FormatException('参照画像の合計サイズが$totalLimitLabelを超えています。');
+        }
+        throw FormatException(
+          '参照画像「${ref.fileName}」が$singleLimitLabelを超えています。',
+        );
       } on PathNotFoundException {
         throw FormatException('参照画像ファイルが見つかりません: ${ref.fileName}');
       } on FileSystemException catch (e) {
@@ -474,7 +580,13 @@ class ReferenceImageItem {
           '参照画像「${ref.fileName}」のファイル形式が不正か、非対応の画像形式です。',
         );
       }
-      final effectiveMime = ref.effectiveMimeType;
+      final strictMime = ref.strictResolvedMimeType;
+      final effectiveMime = strictMime ??
+          (ref.mimeType.trim().isEmpty &&
+                  ImageMediaUtils._normalizedExtension(ref.filePath).isEmpty &&
+                  ImageMediaUtils._normalizedExtension(ref.fileName).isEmpty
+              ? detectedMime
+              : ref.effectiveMimeType);
       if (!ImageMediaUtils.isMatchingRasterMime(effectiveMime, bytes)) {
         throw FormatException(
           '参照画像「${ref.fileName}」の内容（$detectedMime）が'
@@ -551,16 +663,16 @@ class GeneratedImageRecord {
   Map<String, dynamic> toDbMap() => {
     'id': id,
     'session_id': sessionId,
-    'pane_index': paneIndex,
+    'pane_index': paneIndex < 0 ? 0 : paneIndex,
     'file_path': filePath,
-    'mime_type': mimeType,
+    'mime_type': ImageMediaUtils.sanitizeMimeType(mimeType),
     'status': status.name,
     'is_favorite': isFavorite ? 1 : 0,
     'note': note,
     'source_mode': sourceMode.name,
     'model_id': modelId,
     'created_at': createdAt.millisecondsSinceEpoch,
-    'duration_ms': durationMs,
+    'duration_ms': (durationMs != null && durationMs! >= 0) ? durationMs : null,
     'caption_text': captionText,
   };
 
@@ -716,4 +828,8 @@ class GenerationSession {
       images: List<GeneratedImageRecord>.unmodifiable(images),
     );
   }
+}
+
+class _BoundedReadLimitExceeded implements Exception {
+  const _BoundedReadLimitExceeded();
 }

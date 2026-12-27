@@ -20,15 +20,28 @@ class ApiCostLogEntry {
   final double estimatedUsd;
   final DateTime createdAt;
 
+  static const double maxReasonableEstimatedUsd = 1e9;
+
+  static double _normalizeEstimatedUsd(double raw) {
+    if (!raw.isFinite || raw <= 0) return 0.0;
+    return raw > maxReasonableEstimatedUsd ? maxReasonableEstimatedUsd : raw;
+  }
+
+  static String _normalizeResolution(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty) return '1K';
+    final known = ImageResolution.tryFromApiValue(trimmed);
+    return known?.apiValue ?? trimmed;
+  }
+
   Map<String, Object?> toMap() {
-    final trimmedResolution = resolution.trim();
     final safeImageCount = imageCount > 0 ? imageCount : 0;
-    final safeEstimatedUsd =
-        (!estimatedUsd.isFinite || estimatedUsd < 0) ? 0.0 : estimatedUsd;
+    final safeEstimatedUsd = _normalizeEstimatedUsd(estimatedUsd);
+    final normalizedModel = AppSettings.normalizeModelId(modelId);
     return {
       'id': id,
-      'model_id': modelId.trim(),
-      'resolution': trimmedResolution.isEmpty ? '1K' : trimmedResolution,
+      'model_id': normalizedModel,
+      'resolution': _normalizeResolution(resolution),
       'image_count': safeImageCount,
       'estimated_usd': safeEstimatedUsd,
       'created_at': createdAt.millisecondsSinceEpoch,
@@ -41,23 +54,30 @@ class ApiCostLogEntry {
     final rawEstimatedObj = map['estimated_usd'];
     final parsedEstimated = ModelParseUtils.tryFiniteDouble(rawEstimatedObj);
     final double safeEstimated;
-    if (parsedEstimated == null || parsedEstimated < 0) {
+    if (parsedEstimated == null ||
+        parsedEstimated < 0 ||
+        parsedEstimated > maxReasonableEstimatedUsd) {
       if (rawEstimatedObj != null) {
         debugPrint(
           'ApiCostLogEntry: normalized invalid estimated_usd '
           '(${rawEstimatedObj.runtimeType})',
         );
       }
-      safeEstimated = 0.0;
+      safeEstimated = parsedEstimated != null &&
+              parsedEstimated > maxReasonableEstimatedUsd
+          ? maxReasonableEstimatedUsd
+          : 0.0;
     } else {
-      safeEstimated = parsedEstimated;
+      safeEstimated = parsedEstimated == 0 ? 0.0 : parsedEstimated;
     }
-    final rawResolution = ModelParseUtils.tryString(map['resolution'])?.trim();
     return ApiCostLogEntry(
       id: ModelParseUtils.tryString(map['id']) ?? '',
-      modelId: (ModelParseUtils.tryString(map['model_id']) ?? '').trim(),
-      resolution:
-          (rawResolution == null || rawResolution.isEmpty) ? '1K' : rawResolution,
+      modelId: AppSettings.normalizeModelId(
+        ModelParseUtils.tryString(map['model_id']) ?? '',
+      ),
+      resolution: _normalizeResolution(
+        ModelParseUtils.tryString(map['resolution']),
+      ),
       imageCount:
           (safeImageCount != null && safeImageCount > 0) ? safeImageCount : 0,
       estimatedUsd: safeEstimated,

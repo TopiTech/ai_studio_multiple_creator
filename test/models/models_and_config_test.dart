@@ -12,6 +12,7 @@ import 'package:ai_studio_multiple_creator/services/library_repository.dart';
 import 'package:ai_studio_multiple_creator/services/settings_service.dart';
 import 'package:ai_studio_multiple_creator/services/webview_profile_manager.dart';
 import 'package:ai_studio_multiple_creator/utils/reference_image_compressor.dart';
+import 'package:ai_studio_multiple_creator/utils/text_utils.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -754,14 +755,18 @@ void main() {
         selectors: SelectorConfig.defaults,
         autoSubmit: true,
       );
-      final resetIdx = broadcastBody.indexOf(
-        'window.__aiStudioMultiLastSubmitAt = null;',
-      );
       final preRateLimitIdx = broadcastBody.indexOf(
         'const preRateLimit =',
       );
-      expect(resetIdx, greaterThan(-1));
-      expect(preRateLimitIdx, greaterThan(resetIdx));
+      final prematureResetIdx = broadcastBody.indexOf(
+        'window.__aiStudioMultiLastSubmitAt = null;',
+      );
+      final submitTimestampIdx = broadcastBody.indexOf(
+        'window.__aiStudioMultiLastSubmitAt = Date.now();',
+      );
+      expect(preRateLimitIdx, greaterThan(-1));
+      expect(prematureResetIdx, greaterThan(preRateLimitIdx));
+      expect(submitTimestampIdx, greaterThan(preRateLimitIdx));
 
       final defaultObserver = AiStudioJsBridge.buildImageObserverScript(
         paneIndex: 0,
@@ -1213,6 +1218,130 @@ void main() {
       );
       expect(timedOut.wasModified, isFalse);
       expect(timedOut.bytes, same(stripPng));
+    });
+
+    test('Batch 1-2 regressions: text_utils, ApiCostLogEntry, strict MIME/URI/thinking helpers', () {
+      // Surrogate-safe UTF-16 truncation.
+      expect(truncateUtf16Safely('A😀B', 2), 'A');
+      expect(truncateUtf16Safely('A😀B', 3), 'A😀');
+      expect(truncateUtf16Safely('hello', 0), '');
+
+      // Redacts explicit secrets, URL-encoded secrets, AIza keys, and bidi/control chars.
+      final sanitized = sanitizeTextForDisplay(
+        'err \u202Ekey=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz secret=my+key\nnext',
+        secretToRedact: 'my key',
+      );
+      expect(sanitized, isNot(contains('AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz')));
+      expect(sanitized, isNot(contains('my+key')));
+      expect(sanitized, isNot(contains('\u202E')));
+      expect(sanitized, isNot(contains('\n')));
+
+      // FileSystemException hides raw OS path in UI messages.
+      final fsMsg = sanitizeErrorForUi(
+        const FileSystemException(
+          'open failed',
+          r'C:\Users\alice\secret\file.png',
+          OSError('denied', 5),
+        ),
+      );
+      expect(fsMsg, isNot(contains('alice')));
+      expect(fsMsg, contains('code: 5'));
+
+      // ApiCostLogEntry canonicalizes -0.0 and caps extreme estimatedUsd.
+      final entryZero = ApiCostLogEntry.fromMap({
+        'id': 'c1',
+        'model_id': ' models/gemini-nano-banana-3 ',
+        'resolution': '2k',
+        'image_count': 1,
+        'estimated_usd': -0.0,
+        'created_at': 1000,
+      });
+      expect(entryZero.estimatedUsd.isNegative, isFalse);
+      expect(entryZero.modelId, 'gemini-nano-banana-3');
+      expect(entryZero.resolution, '2K');
+      final entryHuge = ApiCostLogEntry.fromMap({
+        'id': 'c2',
+        'model_id': 'gemini-nano-banana-3',
+        'resolution': '1K',
+        'image_count': 1,
+        'estimated_usd': 1e20,
+        'created_at': 1000,
+      });
+      expect(entryHuge.estimatedUsd, ApiCostLogEntry.maxReasonableEstimatedUsd);
+
+      // supportsThinkingBudgetZero excludes image/tts/audio variants.
+      expect(AppSettings.supportsThinkingBudgetZero('gemini-2.5-flash'), isTrue);
+      expect(
+        AppSettings.supportsThinkingBudgetZero('gemini-2.5-flash-image'),
+        isFalse,
+      );
+      expect(
+        AppSettings.supportsThinkingBudgetZero('gemini-2.5-flash-preview-tts'),
+        isFalse,
+      );
+      expect(
+        AppSettings.supportsThinkingBudgetZero('gemini-2.5-flash-native-audio'),
+        isFalse,
+      );
+
+      // Strict URI parsing rejects userInfo and non-http/https schemes.
+      expect(
+        AppSettings.tryParseStrictHttpOrHttpsUri(
+          'https://user:pass@aistudio.google.com/',
+        ),
+        isNull,
+      );
+      expect(
+        AppSettings.tryParseStrictHttpOrHttpsUri('javascript:alert(1)'),
+        isNull,
+      );
+      expect(
+        AppSettings.tryParseStrictHttpOrHttpsUri(
+          'https://aistudio.google.com/prompts/new_chat',
+        ),
+        isNotNull,
+      );
+
+      // PaneGenerationOverride.isEmpty ignores whitespace / models/ sentinel.
+      expect(const PaneGenerationOverride(modelId: 'models/').isEmpty, isTrue);
+
+      // SelectorConfig enforces maxRawJsonLength.
+      final oversizedJson = '{"promptInputSelectors":["${'a' * (SelectorConfig.maxRawJsonLength + 10)}"]}';
+      expect(
+        () => SelectorConfig.tryParseStrictJson(oversizedJson),
+        throwsFormatException,
+      );
+
+      // Strict MIME returns null on unsupported extension/MIME and strips Windows ADS.
+      expect(
+        const ReferenceImageItem(
+          filePath: 'doc.pdf',
+          fileName: 'doc.pdf',
+          mimeType: '',
+        ).strictResolvedMimeType,
+        isNull,
+      );
+      expect(
+        const ReferenceImageItem(
+          filePath: r'C:\tmp\photo.jpg::$DATA',
+          fileName: 'photo.jpg',
+          mimeType: '',
+        ).strictResolvedMimeType,
+        'image/jpeg',
+      );
+
+      // PromptVariationUtils helper counts choice groups and respects cap.
+      expect(
+        PromptVariationUtils.extractChoiceGroupCounts('{a|b} and {a|b}'),
+        {'{a|b}': 2},
+      );
+      expect(
+        PromptVariationUtils.expand(
+          '{1|2|3|4}{a|b|c|d}{x|y|z|w}{p|q|r|s}{u|v|m|n}',
+          maxCombinations: 999999,
+        ).length,
+        lessThanOrEqualTo(PromptVariationUtils.maxAllowedCombinations),
+      );
     });
   });
 }

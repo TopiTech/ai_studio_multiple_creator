@@ -9,7 +9,9 @@ import 'package:http/http.dart' as http;
 
 import '../models/app_settings.dart';
 import '../models/generation_models.dart';
+import '../utils/prompt_variation_utils.dart';
 import '../utils/reference_image_compressor.dart';
+import '../utils/text_utils.dart';
 
 String _encodeJsonPayload(Object? value) => jsonEncode(value);
 
@@ -46,7 +48,9 @@ class GeminiCancelToken {
 
   void addListener(void Function() listener) {
     if (_isCancelled) {
-      listener();
+      try {
+        listener();
+      } catch (_) {}
       return;
     }
     _listeners.add(listener);
@@ -120,13 +124,6 @@ class _PreparedReference {
   Uint8List? bytes;
   final String mimeType;
   final int length;
-}
-
-class _BraceFrame {
-  _BraceFrame(this.start);
-
-  final int start;
-  bool hasPipe = false;
 }
 
 /// Defensively parsed token usage metadata from Gemini API responses.
@@ -274,7 +271,8 @@ class GeminiApiService {
   final int _baseRetryDelayMs;
   final Random _random;
   bool _isDisposed = false;
-  final Map<String, DateTime> _rateLimitCooldownUntilByScope = {};
+  final Stopwatch _cooldownClock = Stopwatch()..start();
+  final Map<String, int> _rateLimitCooldownUntilMsByScope = {};
   final Set<Timer> _activeTimers = {};
   final Set<void Function()> _cancelWaiters = {};
 
@@ -293,9 +291,9 @@ class GeminiApiService {
   /// Test visibility for whether any scoped 429 cooldown is currently active.
   @visibleForTesting
   bool get hasActiveRateLimitCooldown {
-    final now = DateTime.now();
-    _rateLimitCooldownUntilByScope.removeWhere((_, until) => !until.isAfter(now));
-    return _rateLimitCooldownUntilByScope.isNotEmpty;
+    final nowMs = _cooldownClock.elapsedMilliseconds;
+    _rateLimitCooldownUntilMsByScope.removeWhere((_, untilMs) => untilMs <= nowMs);
+    return _rateLimitCooldownUntilMsByScope.isNotEmpty;
   }
 
   // Gemini inline image requests have traditionally been limited to a 20MB total
@@ -462,7 +460,7 @@ class GeminiApiService {
     text = text.replaceAll(_querySecretPattern, r'$1[REDACTED]');
     text = text.replaceAll(_controlCharsPattern, ' ').trim();
     if (maxLength > 0 && text.length > maxLength) {
-      return '${text.substring(0, maxLength)}...';
+      return '${truncateUtf16Safely(text, maxLength)}...';
     }
     return text;
   }
@@ -737,6 +735,9 @@ class GeminiApiService {
     secondaryToken?.addListener(onAbort);
 
     try {
+      if (completer.isCompleted || isAborted()) {
+        throw const _CancelledException();
+      }
       final request = http.Request(method, uri);
       request.headers.addAll(headers);
       if (encodedBodyBytes != null) {
@@ -768,12 +769,19 @@ class GeminiApiService {
               );
               return;
             }
+            final effectiveMaxBytes =
+                (streamed.statusCode < 200 || streamed.statusCode >= 300)
+                ? (maxResponseBytes < _maxMetadataResponseBytes
+                      ? maxResponseBytes
+                      : _maxMetadataResponseBytes)
+                : maxResponseBytes;
             final declaredLength =
                 _parseContentLengthHeader(streamed.headers) ??
                 streamed.contentLength;
-            if (declaredLength != null && declaredLength > maxResponseBytes) {
+            if (declaredLength != null && declaredLength > effectiveMaxBytes) {
               _discardStream(streamed.stream);
-              final limitMb = (maxResponseBytes / (1024 * 1024)).toStringAsFixed(0);
+              final limitMb =
+                  (effectiveMaxBytes / (1024 * 1024)).toStringAsFixed(0);
               completer.completeError(
                 FormatException('API レスポンスサイズが上限 (${limitMb}MB) を超えています。'),
               );
@@ -785,10 +793,10 @@ class GeminiApiService {
             subscription = streamed.stream.listen(
               (chunk) {
                 if (completer.isCompleted) return;
-                if (chunk.length > maxResponseBytes - totalBytes) {
+                if (chunk.length > effectiveMaxBytes - totalBytes) {
                   cancelStream();
                   final limitMb =
-                      (maxResponseBytes / (1024 * 1024)).toStringAsFixed(0);
+                      (effectiveMaxBytes / (1024 * 1024)).toStringAsFixed(0);
                   completer.completeError(
                     FormatException('API レスポンスサイズが上限 (${limitMb}MB) を超えています。'),
                   );
@@ -881,11 +889,9 @@ class GeminiApiService {
     }
     final unsupportedInputs = <String>[];
     for (final ref in referenceImages) {
-      final inferredMime = ref.resolvedMimeType;
-      final normalizedMime = ref.effectiveMimeType;
-      if (!inferredMime.startsWith('image/') ||
-          inferredMime.contains('svg') ||
-          !supportedReferenceMimeTypes.contains(normalizedMime)) {
+      final strictMime = ref.strictResolvedMimeType;
+      if (strictMime == null ||
+          !supportedReferenceMimeTypes.contains(strictMime)) {
         unsupportedInputs.add(ref.fileName);
       }
     }
@@ -936,16 +942,15 @@ class GeminiApiService {
       if (_isCancelled(cancelToken, secondaryToken)) {
         throw const _CancelledException();
       }
-      final effectiveMime = ref.effectiveMimeType;
-      final resolvedMime = ref.resolvedMimeType;
-      if (!resolvedMime.startsWith('image/') ||
-          resolvedMime.contains('svg') ||
-          !supportedReferenceMimeTypes.contains(effectiveMime)) {
+      final strictMime = ref.strictResolvedMimeType;
+      if (strictMime == null ||
+          !supportedReferenceMimeTypes.contains(strictMime)) {
         throw FormatException(
           '未対応の参照画像形式です: ${ref.fileName}'
           '（PNG / JPEG / WebP / HEIC / HEIF に対応）',
         );
       }
+      final effectiveMime = strictMime;
       final Uint8List rawBytes;
       try {
         rawBytes = await ref.readBytes();
@@ -1269,10 +1274,10 @@ class GeminiApiService {
             'retry-after',
           ),
         );
-        if (status == 429 && attempt < _maxRetries) {
-          _recordRateLimitCooldown(cooldownScope, delayMs);
-        }
         if (attempt < _maxRetries) {
+          if (status == 429) {
+            _recordRateLimitCooldown(cooldownScope, delayMs);
+          }
           final reason = status == 429
               ? 'レート制限(429)'
               : 'サーバー混雑($status)';
@@ -1471,7 +1476,7 @@ class GeminiApiService {
               'retry-after',
             ),
           );
-          if (queryResp.statusCode == 429 && attempt < _maxRetries) {
+          if (queryResp.statusCode == 429) {
             _recordRateLimitCooldown(_filesUploadCooldownScope, delayMs);
           }
           if (attempt < _maxRetries) {
@@ -1505,9 +1510,15 @@ class GeminiApiService {
           final rawFile = decoded?['file'];
           final fileMap = rawFile is Map<String, dynamic> ? rawFile : decoded;
           final uri = fileMap?['uri']?.toString().trim() ?? '';
-          if (uri.isNotEmpty) {
+          final name = fileMap?['name']?.toString().trim() ?? '';
+          final state =
+              fileMap?['state']?.toString().trim().toUpperCase() ?? '';
+          if (uri.isNotEmpty || (state == 'PROCESSING' && name.isNotEmpty)) {
             _clearExpiredCooldown(_filesUploadCooldownScope);
             return queryResp;
+          }
+          if (name.isNotEmpty) {
+            await _cleanupUploadedFiles([name], apiKey: apiKey);
           }
           throw FormatException(
             '$errorPrefix: アップロードは完了しましたがファイル情報を取得できませんでした。',
@@ -1633,7 +1644,7 @@ class GeminiApiService {
           attempt: attempt,
           retryAfterHeader: _headerValueIgnoreCase(resp.headers, 'retry-after'),
         );
-        if (resp.statusCode == 429 && attempt < _maxRetries) {
+        if (resp.statusCode == 429) {
           _recordRateLimitCooldown(_filesUploadCooldownScope, delayMs);
         }
         if (attempt < _maxRetries) {
@@ -1689,17 +1700,22 @@ class GeminiApiService {
     var currentUri = uri;
     var currentMime = mimeType;
     var transientRetries = 0;
-    final maxTransientRetries = _maxRetries < 1 ? 1 : _maxRetries;
+    final maxTransientRetries = _maxRetries;
+    var skipPollDelay = false;
     for (var attempt = 1; attempt <= _maxFileStatePollAttempts; attempt++) {
       onStatusUpdate?.call(
         'Files API ファイル処理を待機中 ($attempt/$_maxFileStatePollAttempts)...',
       );
-      final ok = await _delayCancellable(
-        _fileStatePollDelayMs,
-        cancelToken: cancelToken,
-        secondaryToken: secondaryToken,
-      );
-      if (!ok) throw const _CancelledException();
+      if (skipPollDelay) {
+        skipPollDelay = false;
+      } else {
+        final ok = await _delayCancellable(
+          _fileStatePollDelayMs,
+          cancelToken: cancelToken,
+          secondaryToken: secondaryToken,
+        );
+        if (!ok) throw const _CancelledException();
+      }
       final cooldownOk = await _waitForSharedCooldownIfNeeded(
         cooldownScope: _filesUploadCooldownScope,
         cancelToken: cancelToken,
@@ -1731,6 +1747,7 @@ class GeminiApiService {
             secondaryToken: secondaryToken,
           );
           if (!waitOk) throw const _CancelledException();
+          skipPollDelay = true;
           attempt--;
           continue;
         }
@@ -1745,6 +1762,7 @@ class GeminiApiService {
             secondaryToken: secondaryToken,
           );
           if (!waitOk) throw const _CancelledException();
+          skipPollDelay = true;
           attempt--;
           continue;
         }
@@ -1759,13 +1777,13 @@ class GeminiApiService {
             secondaryToken: secondaryToken,
           );
           if (!waitOk) throw const _CancelledException();
+          skipPollDelay = true;
           attempt--;
           continue;
         }
         rethrow;
       }
-      if (_idempotentRetryableStatusCodes.contains(pollResp.statusCode) &&
-          transientRetries < maxTransientRetries) {
+      if (_idempotentRetryableStatusCodes.contains(pollResp.statusCode)) {
         final delayMs = _computeRetryDelayMs(
           attempt: transientRetries,
           retryAfterHeader: _headerValueIgnoreCase(
@@ -1773,18 +1791,21 @@ class GeminiApiService {
             'retry-after',
           ),
         );
-        if (pollResp.statusCode == 429 || pollResp.statusCode == 503) {
+        if (pollResp.statusCode == 429) {
           _recordRateLimitCooldown(_filesUploadCooldownScope, delayMs);
         }
-        transientRetries++;
-        final waitOk = await _delayCancellable(
-          delayMs,
-          cancelToken: cancelToken,
-          secondaryToken: secondaryToken,
-        );
-        if (!waitOk) throw const _CancelledException();
-        attempt--;
-        continue;
+        if (transientRetries < maxTransientRetries) {
+          transientRetries++;
+          final waitOk = await _delayCancellable(
+            delayMs,
+            cancelToken: cancelToken,
+            secondaryToken: secondaryToken,
+          );
+          if (!waitOk) throw const _CancelledException();
+          skipPollDelay = true;
+          attempt--;
+          continue;
+        }
       }
       if (pollResp.statusCode < 200 || pollResp.statusCode >= 300) {
         throw FormatException(
@@ -1845,7 +1866,7 @@ class GeminiApiService {
           'Content-Type': 'application/json',
         },
         body: jsonEncode({
-          'file': {'display_name': fileName},
+          'file': {'display_name': truncateUtf16Safely(fileName, 512)},
         }),
         apiKey: trimmedKey,
         cancelToken: cancelToken,
@@ -2068,19 +2089,26 @@ class GeminiApiService {
     return backoffWithJitter;
   }
 
+  void _pruneExpiredCooldowns(int nowMs) {
+    _rateLimitCooldownUntilMsByScope.removeWhere((_, untilMs) => untilMs <= nowMs);
+  }
+
   void _recordRateLimitCooldown(String scope, int delayMs) {
     if (delayMs <= 0) return;
-    final candidate = DateTime.now().add(Duration(milliseconds: delayMs));
-    final current = _rateLimitCooldownUntilByScope[scope];
-    if (current == null || candidate.isAfter(current)) {
-      _rateLimitCooldownUntilByScope[scope] = candidate;
+    final nowMs = _cooldownClock.elapsedMilliseconds;
+    _pruneExpiredCooldowns(nowMs);
+    final candidateMs = nowMs + delayMs;
+    final currentMs = _rateLimitCooldownUntilMsByScope[scope];
+    if (currentMs == null || candidateMs > currentMs) {
+      _rateLimitCooldownUntilMsByScope[scope] = candidateMs;
     }
   }
 
   void _clearExpiredCooldown(String scope) {
-    final cooldownUntil = _rateLimitCooldownUntilByScope[scope];
-    if (cooldownUntil == null || !cooldownUntil.isAfter(DateTime.now())) {
-      _rateLimitCooldownUntilByScope.remove(scope);
+    final nowMs = _cooldownClock.elapsedMilliseconds;
+    final cooldownUntilMs = _rateLimitCooldownUntilMsByScope[scope];
+    if (cooldownUntilMs == null || cooldownUntilMs <= nowMs) {
+      _rateLimitCooldownUntilMsByScope.remove(scope);
     }
   }
 
@@ -2091,9 +2119,11 @@ class GeminiApiService {
     GeminiCancelToken? secondaryToken,
   }) async {
     while (!_isCancelled(cancelToken, secondaryToken)) {
-      final until = _rateLimitCooldownUntilByScope[cooldownScope];
-      if (until == null) return true;
-      final remainingMs = until.difference(DateTime.now()).inMilliseconds;
+      final nowMs = _cooldownClock.elapsedMilliseconds;
+      _pruneExpiredCooldowns(nowMs);
+      final untilMs = _rateLimitCooldownUntilMsByScope[cooldownScope];
+      if (untilMs == null) return true;
+      final remainingMs = untilMs - nowMs;
       if (remainingMs <= 0) return true;
       final baseWaitMs = remainingMs.clamp(0, _maxRetryDelayMs);
       final wakeupJitterRange = max(1, min(250, baseWaitMs ~/ 10));
@@ -2518,8 +2548,16 @@ class GeminiApiService {
                 );
               }
               if (validated == null) {
-                if (rawDataString.trim().toLowerCase().startsWith('data:') &&
-                    rawDataString.trim().endsWith(',')) {
+                final trimmedRaw = rawDataString.trim();
+                final lowerRaw = trimmedRaw.toLowerCase();
+                final isEmptyValidDataUri =
+                    lowerRaw.startsWith('data:') &&
+                    trimmedRaw.endsWith(',') &&
+                    ImageMediaUtils.tryStripDataUriAndValidate(
+                          '${trimmedRaw}AA==',
+                        ) !=
+                        null;
+                if (isEmptyValidDataUri) {
                   sawEmptyImageData = true;
                 } else {
                   sawInvalidImageData = true;
@@ -3112,49 +3150,17 @@ class GeminiApiService {
       'Output only the optimized prompt text. Do not include explanations, '
       'quotes, prefixes, or markdown fences.';
 
-  static Map<String, int> _extractVariationGroupCounts(String input) {
-    final counts = <String, int>{};
-    final stack = <_BraceFrame>[];
-    for (var i = 0; i < input.length; i++) {
-      final ch = input.codeUnitAt(i);
-      if (ch == 0x5C && i + 1 < input.length) {
-        // Skip escaped character.
-        i++;
-        continue;
-      }
-      if (ch == 0x7B) {
-        // '{'
-        stack.add(_BraceFrame(i));
-      } else if (ch == 0x7C) {
-        // '|'
-        if (stack.isNotEmpty) {
-          stack.last.hasPipe = true;
-        }
-      } else if (ch == 0x7D) {
-        // '}'
-        if (stack.isNotEmpty) {
-          final frame = stack.removeLast();
-          if (frame.hasPipe) {
-            if (stack.isEmpty) {
-              final group = input.substring(frame.start, i + 1);
-              counts[group] = (counts[group] ?? 0) + 1;
-            } else {
-              stack.last.hasPipe = true;
-            }
-          }
-        }
-      }
-    }
-    return counts;
-  }
-
   static bool _preservesAllVariationGroups({
     required String originalPrompt,
     required String optimizedPrompt,
   }) {
-    final expected = _extractVariationGroupCounts(originalPrompt);
+    final expected = PromptVariationUtils.extractChoiceGroupCounts(
+      originalPrompt,
+    );
     if (expected.isEmpty) return true;
-    final actual = _extractVariationGroupCounts(optimizedPrompt);
+    final actual = PromptVariationUtils.extractChoiceGroupCounts(
+      optimizedPrompt,
+    );
     for (final entry in expected.entries) {
       if ((actual[entry.key] ?? 0) < entry.value) {
         return false;
@@ -3229,7 +3235,7 @@ class GeminiApiService {
       final generationConfig = <String, dynamic>{
         'temperature': 0.2,
         'maxOutputTokens': _maxOptimizeOutputTokens,
-        if (normalizedModelId.startsWith('gemini-2.5-flash'))
+        if (AppSettings.supportsThinkingBudgetZero(normalizedModelId))
           'thinkingConfig': {'thinkingBudget': 0},
       };
       final body = jsonEncode({

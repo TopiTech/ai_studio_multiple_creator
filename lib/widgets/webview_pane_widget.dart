@@ -29,11 +29,25 @@ class WebviewPaneWidget extends StatefulWidget {
 }
 
 class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
+  static final Expando<int> _envIds = Expando<int>('webviewEnvIds');
+  static int _nextEnvId = 1;
+
+  static int _envIdFor(WebViewEnvironment? env) {
+    if (env == null) return 0;
+    final existing = _envIds[env];
+    if (existing != null) return existing;
+    final assigned = _nextEnvId++;
+    _envIds[env] = assigned;
+    return assigned;
+  }
+
   InAppWebViewController? _activeWebController;
   WorkspaceController? _registeredOwner;
   int? _registeredPaneIndex;
   String? _activeControllerKey;
   String? _activeCaptureNonce;
+  bool _renderProcessCrashed = false;
+  int _webviewRecreateSeq = 0;
 
   static String _generateCaptureNonce() {
     final rng = Random.secure();
@@ -45,7 +59,7 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
   }
 
   String _currentWebViewKey(WorkspaceController ctrl) {
-    final envId = identityHashCode(
+    final envId = _envIdFor(
       ctrl.webViewEnvironmentForPane(widget.paneIndex),
     );
     return '${widget.paneIndex}|${ctrl.accountIndexForPane(widget.paneIndex)}|${ctrl.settings.effectiveUserAgent ?? 'default'}|$envId';
@@ -61,7 +75,11 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
     if (active != null) {
       try {
         active.removeJavaScriptHandler(handlerName: 'onImageCaptured');
-      } catch (_) {}
+      } catch (e) {
+        debugPrint(
+          'WebviewPaneWidget[${widget.paneIndex}]: removeJavaScriptHandler failed: ${e.runtimeType}',
+        );
+      }
       final owner = _registeredOwner ?? widget.controller;
       final paneIndex = _registeredPaneIndex ?? widget.paneIndex;
       owner.unregisterWebController(paneIndex, active, notify: false);
@@ -110,7 +128,7 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
       uri.hasPort ? uri.port : (uri.scheme.toLowerCase() == 'https' ? 443 : 80);
 
   static bool _matchesConfiguredHttpOrigin(Uri candidate, String configuredUrl) {
-    final configured = Uri.tryParse(configuredUrl.trim());
+    final configured = AppSettings.tryParseStrictHttpOrHttpsUri(configuredUrl);
     if (configured == null || configured.scheme.toLowerCase() != 'http') {
       return false;
     }
@@ -124,9 +142,16 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
     required bool isMainFrame,
     required WorkspaceController ctrl,
   }) {
+    if (uri.userInfo.isNotEmpty || uri.host.contains('@')) {
+      return false;
+    }
     final s = uri.scheme.toLowerCase();
-    if (s == 'https' || s == 'about') {
+    if (s == 'https') {
       return true;
+    }
+    if (s == 'about') {
+      final raw = uri.toString().toLowerCase();
+      return raw == 'about:blank' || raw == 'about:srcdoc';
     }
     if (s == 'blob') {
       return !isMainFrame;
@@ -194,15 +219,16 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
                     ctrl.isWebViewImageMode && ctrl.isAdvancedMode;
                 final hasOverride =
                     ctrl.paneOverrideForPane(widget.paneIndex) != null;
-                final isBusy = ctrl.isAnyBatchOrBroadcastRunning;
+                final isBusy = ctrl.isInteractionBusy;
 
                 void openHome() {
+                  final targetCtrl = widget.controller;
                   safeUnawaited(
                     runGuardedUiAction(
                       context,
-                      () => ctrl.openUrlInPane(
+                      () => targetCtrl.openUrlInPane(
                         widget.paneIndex,
-                        ctrl.webView.targetUrlForPane(widget.paneIndex),
+                        targetCtrl.webView.targetUrlForPane(widget.paneIndex),
                       ),
                       errorPrefix: 'ページの移動に失敗しました',
                     ),
@@ -210,11 +236,14 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
                 }
 
                 void capture() {
+                  final targetCtrl = widget.controller;
                   safeUnawaited(
                     runGuardedUiAction(
                       context,
                       () async {
-                        await ctrl.manualCaptureFromPane(widget.paneIndex);
+                        await targetCtrl.manualCaptureFromPane(
+                          widget.paneIndex,
+                        );
                       },
                       errorPrefix: '画像回収に失敗しました',
                     ),
@@ -222,10 +251,11 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
                 }
 
                 void reload() {
+                  final targetCtrl = widget.controller;
                   safeUnawaited(
                     runGuardedUiAction(
                       context,
-                      () => ctrl.reloadPane(widget.paneIndex),
+                      () => targetCtrl.reloadPane(widget.paneIndex),
                       errorPrefix: 'リロードに失敗しました',
                     ),
                   );
@@ -331,7 +361,7 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
                         tooltip: 'ページ操作',
                         padding: EdgeInsets.zero,
                         onSelected: (value) {
-                          if (widget.controller.isAnyBatchOrBroadcastRunning) {
+                          if (widget.controller.isInteractionBusy) {
                             return;
                           }
                           if (value == 'home') {
@@ -491,9 +521,41 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
             ),
           Expanded(
             key: ValueKey('webview_pane_body_${widget.paneIndex}'),
-            child: InAppWebView(
+            child: _renderProcessCrashed
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.warning_amber_rounded,
+                            size: 36,
+                            color: theme.colorScheme.error,
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'WebView のレンダリングプロセスが停止しました。',
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton.tonalIcon(
+                            onPressed: () {
+                              setState(() {
+                                _renderProcessCrashed = false;
+                                _webviewRecreateSeq++;
+                              });
+                            },
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('再読み込み'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : InAppWebView(
               key: ValueKey(
-                'inappwebview-${widget.paneIndex}-acc-$accountIndex-ua-${ctrl.settings.effectiveUserAgent ?? 'default'}-env-${identityHashCode(webViewEnvironment)}',
+                'inappwebview-${widget.paneIndex}-acc-$accountIndex-ua-${ctrl.settings.effectiveUserAgent ?? 'default'}-env-${_envIdFor(webViewEnvironment)}-seq-$_webviewRecreateSeq',
               ),
               webViewEnvironment: webViewEnvironment,
               initialUrlRequest: URLRequest(
@@ -510,6 +572,7 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
                 supportMultipleWindows: false,
                 mediaPlaybackRequiresUserGesture: true,
                 mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+                safeBrowsingEnabled: true,
                 useHybridComposition: true,
                 useShouldOverrideUrlLoading: true,
                 allowContentAccess: false,
@@ -707,6 +770,39 @@ class _WebviewPaneWidgetState extends State<WebviewPaneWidget> {
                     widget.paneIndex,
                     error.description,
                   );
+                }
+              },
+              onReceivedHttpError: (webController, request, errorResponse) {
+                if (!_isActiveController(webController)) {
+                  return;
+                }
+                final statusCode = errorResponse.statusCode;
+                if ((request.isForMainFrame ?? false) &&
+                    statusCode != null &&
+                    statusCode >= 400) {
+                  widget.controller.updateWebPaneError(
+                    widget.paneIndex,
+                    'HTTP $statusCode',
+                  );
+                }
+              },
+              onRenderProcessGone: (webController, detail) {
+                if (!_isActiveController(webController)) {
+                  return;
+                }
+                debugPrint(
+                  'WebviewPaneWidget[${widget.paneIndex}]: render process gone '
+                  '(didCrash=${detail.didCrash})',
+                );
+                _releaseActiveController();
+                widget.controller.updateWebPaneError(
+                  widget.paneIndex,
+                  detail.didCrash
+                      ? 'WebView レンダラがクラッシュしました'
+                      : 'WebView レンダラが停止しました',
+                );
+                if (mounted) {
+                  setState(() => _renderProcessCrashed = true);
                 }
               },
             ),

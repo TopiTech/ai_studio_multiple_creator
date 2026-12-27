@@ -2178,3 +2178,98 @@ test('16. ISSUE-04: re-installing image observer preserves captureNonce across m
     assert.equal(payloads[1].nonce, 'nonce-3');
   }
 });
+
+test('17. Batch 2b regressions: img.src swap drop, non-writable nonce setter, status 429 context, stop icon text, and px suffix', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  // (a) Swapping img.src while fetch is awaiting drops the stale bytes instead of recording them.
+  {
+    let releaseBlob;
+    const blobStarted = new Promise((res) => { releaseBlob = res; });
+    let resolveFetchBody;
+    const h = createHarness({
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'image/png' },
+        blob: () => {
+          releaseBlob();
+          return new Promise((res) => { resolveFetchBody = res; });
+        },
+      }),
+    });
+    const img = h.el('img', {
+      src: 'https://aistudio.google.com/before-swap.png',
+      complete: true,
+      naturalWidth: 512,
+      naturalHeight: 512,
+    });
+    h.document.body.appendChild(img);
+    h.context.aiStudioInstallImageObserver({
+      paneIndex: 0,
+      minDim: 0,
+      selectors: ['img'],
+      autoCaptureEnabled: false,
+      captureNonce: 'swap-nonce',
+    });
+    const desc = Object.getOwnPropertyDescriptor(h.window, '__aiStudioMultiCaptureNonceSetter');
+    assert.equal(desc.writable, false);
+    assert.equal(desc.configurable, false);
+
+    const scanPromise = h.window.__aiStudioMultiManualScan();
+    await blobStarted;
+    img.src = 'https://aistudio.google.com/after-swap.png';
+    resolveFetchBody(new FakeBlob([pngBytes], { type: 'image/png' }));
+    await h.timers.runUntilSettled(scanPromise);
+    const captures = h.callHandlerCalls.filter((c) => c.name === 'onImageCaptured');
+    assert.equal(captures.length, 0);
+  }
+
+  // (b) [role="status"] bare "429" without rate-limit context is ignored,
+  //     while [role="alert"] "Error id 123: HTTP 429" is detected.
+  {
+    const h = createHarness();
+    const statusEl = h.el('div', { role: 'status', textContent: 'Item 429 ready' });
+    h.document.body.appendChild(statusEl);
+    assert.equal(h.context.detectRateLimitBanner(h.document), null);
+
+    const alertEl = h.el('div', { role: 'alert', textContent: 'Error id 123: HTTP 429' });
+    h.document.body.appendChild(alertEl);
+    assert.ok(h.context.detectRateLimitBanner(h.document));
+  }
+
+  // (c) __aiStudioIsStopButtonText detects stop text cleanly while ignoring mat-icon ligature noise.
+  {
+    const h = createHarness();
+    const btn = h.el('button', { 'aria-label': '' });
+    btn.appendChild(h.el('mat-icon', { textContent: 'stop_circle' }));
+    btn.appendChild(h.el('span', { textContent: '停止' }));
+    assert.equal(h.context.__aiStudioIsStopButtonText(btn), true);
+
+    const nonStopBtn = h.el('button', { 'aria-label': '' });
+    nonStopBtn.appendChild(h.el('mat-icon', { textContent: 'stop_circle' }));
+    nonStopBtn.appendChild(h.el('span', { textContent: 'Run prompt' }));
+    assert.equal(h.context.__aiStudioIsStopButtonText(nonStopBtn), false);
+  }
+
+  // (d) apply_run_settings.js supports px suffix in resolution option matching (e.g. "1024px x 1024px").
+  {
+    const h = createHarness();
+    const panel = h.el('ms-run-settings');
+    const combo = h.el('mat-select', { role: 'combobox', 'aria-label': 'Resolution' });
+    const valueEl = h.el('span', { class: 'mat-mdc-select-value-text', textContent: '1024px × 1024px' });
+    combo.appendChild(valueEl);
+    panel.appendChild(combo);
+    h.document.body.appendChild(panel);
+
+    const report = JSON.parse(
+      await h.timers.runUntilSettled(
+        h.context.aiStudioApplyRunSettings({
+          resolution: '1K',
+          selectors: DEFAULT_SELECTORS,
+        }),
+      ),
+    );
+    assert.equal(report.results.resolution.status, 'already_set');
+  }
+});

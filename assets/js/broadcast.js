@@ -88,26 +88,7 @@ async function aiStudioBroadcast(payload) {
   }
 
   function getCleanButtonText(el) {
-    if (!el) return '';
-    const parts = [];
-    const walk = (node) => {
-      if (!node) return;
-      if (node.nodeType === 3) {
-        const t = (node.nodeValue || '').trim();
-        if (t) parts.push(t);
-        return;
-      }
-      if (node.nodeType !== 1) return;
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
-      const cls = typeof node.className === 'string' ? node.className : '';
-      if (cls.includes('material-icons') || cls.includes('material-symbols')) return;
-      for (const child of node.childNodes) {
-        walk(child);
-      }
-    };
-    walk(el);
-    return parts.join(' ').replace(/\s+/g, ' ').trim();
+    return __aiStudioGetCleanText(el);
   }
 
   function isButtonDisabled(btn) {
@@ -310,26 +291,7 @@ async function aiStudioBroadcast(payload) {
     return fallback;
   }
 
-  if (typeof window.__aiStudioMultiAbortBroadcast !== 'function') {
-    window.__aiStudioMultiAbortBroadcast = (epoch) => {
-      if (typeof epoch !== 'number') return;
-      if (!(window.__aiStudioMultiAbortedEpochs instanceof Set)) {
-        window.__aiStudioMultiAbortedEpochs = new Set();
-      }
-      window.__aiStudioMultiAbortedEpochs.add(epoch);
-      while (window.__aiStudioMultiAbortedEpochs.size > 100) {
-        const oldest = window.__aiStudioMultiAbortedEpochs.values().next().value;
-        if (oldest === undefined) break;
-        window.__aiStudioMultiAbortedEpochs.delete(oldest);
-      }
-      if (
-        typeof window.__aiStudioMultiBroadcastEpoch !== 'number' ||
-        epoch > window.__aiStudioMultiBroadcastEpoch
-      ) {
-        window.__aiStudioMultiBroadcastEpoch = epoch;
-      }
-    };
-  }
+  __aiStudioEnsureAbortRegistry();
 
   const isSubmissionAborted = () => {
     if (safePayload.submitEpoch === undefined || safePayload.submitEpoch === null) {
@@ -384,9 +346,6 @@ async function aiStudioBroadcast(payload) {
         return JSON.stringify(report);
       }
 
-      // 新しい入力/送信シーケンスの開始時点で前回送信フラグをクリアし、
-      // 注入待機や遅延中に旧タイムスタンプが誤って post-submit 扱いにされるのを防ぐ。
-      window.__aiStudioMultiLastSubmitAt = null;
       const preRateLimit = detectRateLimitBanner(document);
       if (preRateLimit) {
         report.rateLimited = true;
@@ -463,6 +422,12 @@ async function aiStudioBroadcast(payload) {
           }
         }
         await new Promise((r) => setTimeout(r, 350));
+        if (isSubmissionAborted()) {
+          report.submitted = false;
+          report.submitMethod = 'aborted_epoch';
+          report.submitDetail = '送信前にキャンセルされました';
+          return JSON.stringify(report);
+        }
       }
 
       // 2. プロンプトテキストの注入
@@ -563,6 +528,12 @@ async function aiStudioBroadcast(payload) {
       if (safePayload.autoSubmit) {
         const delayMs = (sel.submitDelayMs || 650) + (safePayload.extraSubmitDelayMs || 0);
         await new Promise((r) => setTimeout(r, delayMs));
+        if (isSubmissionAborted()) {
+          report.submitted = false;
+          report.submitMethod = 'aborted_epoch';
+          report.submitDetail = '送信前にキャンセルされました';
+          return JSON.stringify(report);
+        }
 
         const countVisibleStopButtons = () => __aiStudioFindVisibleStopButtons(document).length;
 
@@ -616,18 +587,34 @@ async function aiStudioBroadcast(payload) {
           return false;
         };
 
-        const initialWaitMs = hasFiles ? 2500 : 1500;
-        const fallbackWaitMs = hasFiles ? 1200 : 800;
+        const hasActiveUploadIndicator = () => {
+          try {
+            const container = findPromptContainer(findPromptInput());
+            if (!container || !container.querySelectorAll) return false;
+            const indicators = container.querySelectorAll(
+              'ms-progress-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"]'
+            );
+            for (const el of indicators) {
+              if (isVisible(el)) return true;
+            }
+          } catch (_) {}
+          return false;
+        };
+
+        const initialWaitMs = hasFiles ? 4000 : 1500;
+        const fallbackWaitMs = hasFiles ? 1500 : 800;
 
         const waitForSubmissionStart = async (clickedBtn, timeoutMs = initialWaitMs) => {
           const start = Date.now();
           while (Date.now() - start < timeoutMs) {
+            if (isSubmissionAborted()) return didSubmissionStart(clickedBtn);
             await new Promise((r) => setTimeout(r, 150));
             if (didSubmissionStart(clickedBtn)) return true;
           }
           return didSubmissionStart(clickedBtn);
         };
 
+        let clickedSubmit = false;
         if (isSubmissionAborted()) {
           report.submitted = false;
           report.submitMethod = 'aborted_epoch';
@@ -638,17 +625,21 @@ async function aiStudioBroadcast(payload) {
           } catch (_) {}
           markGenerationAwaiting();
           submitBtn.click();
+          clickedSubmit = true;
 
           if (await waitForSubmissionStart(submitBtn, initialWaitMs)) {
             report.submitted = true;
             report.submitMethod = 'button.click';
+          } else if (isSubmissionAborted()) {
+            report.submitted = false;
+            report.submitMethod = 'aborted_after_click';
+            report.submitDetail = '送信ボタン押下後にキャンセルされました';
           } else {
             const banner = __aiStudioScanErrorBanners(document);
             if (banner.rateLimited) {
               report.rateLimited = true;
               report.rateLimitText = banner.rateLimitText;
             }
-            // ボタンラベルが Ctrl+Enter モードか Enter モードかに合わせてキーボードフォールバックを1回試行
             const label = (
               (submitBtn.getAttribute('aria-label') || '') + ' ' + getCleanButtonText(submitBtn)
             ).toLowerCase();
@@ -656,8 +647,12 @@ async function aiStudioBroadcast(payload) {
             const targetInput = findPromptInput();
             if (isSubmissionAborted()) {
               report.submitted = false;
-              report.submitMethod = 'aborted_epoch';
-              report.submitDetail = '送信前にキャンセルされました';
+              report.submitMethod = 'aborted_after_click';
+              report.submitDetail = '送信ボタン押下後にキャンセルされました';
+            } else if (hasActiveUploadIndicator()) {
+              report.submitted = false;
+              report.submitMethod = 'click_uploading';
+              report.submitDetail = 'アップロード・送信処理が継続中のため Enter フォールバックを抑止しました';
             } else if (targetInput && !didSubmissionStart(submitBtn) && !banner.rateLimited && !banner.errorText) {
               dispatchEnterShortcut(targetInput, prefersCtrl);
               if (await waitForSubmissionStart(submitBtn, fallbackWaitMs)) {
@@ -686,13 +681,14 @@ async function aiStudioBroadcast(payload) {
           if (targetInput) {
             markGenerationAwaiting();
             dispatchEnterShortcut(targetInput, true);
+            clickedSubmit = true;
             if (await waitForSubmissionStart(null, initialWaitMs)) {
               report.submitted = true;
               report.submitMethod = 'keyboard.ctrl_enter';
             } else if (isSubmissionAborted()) {
               report.submitted = false;
-              report.submitMethod = 'aborted_epoch';
-              report.submitDetail = '送信前にキャンセルされました';
+              report.submitMethod = 'aborted_after_click';
+              report.submitDetail = '送信操作後にキャンセルされました';
             } else {
               dispatchEnterShortcut(targetInput, false);
               if (await waitForSubmissionStart(null, fallbackWaitMs)) {
@@ -717,8 +713,10 @@ async function aiStudioBroadcast(payload) {
             report.rateLimitText = postRateLimit;
           }
         }
-        if (!report.submitted) {
-          window.__aiStudioMultiLastSubmitAt = null;
+        if (!report.submitted && report.submitMethod !== 'aborted_after_click') {
+          if (clickedSubmit) {
+            window.__aiStudioMultiLastSubmitAt = null;
+          }
           restoreBaselineIfNeeded();
         }
       }
@@ -733,9 +731,7 @@ async function aiStudioBroadcast(payload) {
     return JSON.stringify(report);
   };
 
-  const task = (window.__aiStudioBroadcastQueue || Promise.resolve())
-    .catch(() => {})
-    .then(runOnce);
+  const task = __aiStudioEnqueuePaneAction(runOnce);
   window.__aiStudioBroadcastQueue = task;
   return await task;
 }

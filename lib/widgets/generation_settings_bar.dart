@@ -84,17 +84,21 @@ class GenerationSettingsBar extends StatelessWidget {
                 errorPrefix: '解像度の変更に失敗しました',
               ),
             ),
-            if (preset.supportsThinking)
+            if (preset.supportsThinking &&
+                preset.normalizeThinkingLevelOrNull(settings.thinkingLevel) !=
+                    null)
               _SettingMenuButton<ThinkingLevel>(
                 icon: Icons.psychology_outlined,
                 label:
-                    '思考 ${preset.normalizeThinkingLevel(settings.thinkingLevel).label}',
+                    '思考 ${preset.normalizeThinkingLevelOrNull(settings.thinkingLevel)!.label}',
                 tooltip: isWebImage
                     ? '全画面の AI Studio 思考強度を一括変更'
                     : '全画面の思考強度を一括変更',
                 enabled: enabled,
                 values: preset.supportedThinkingLevels,
-                selected: preset.normalizeThinkingLevel(settings.thinkingLevel),
+                selected: preset.normalizeThinkingLevelOrNull(
+                  settings.thinkingLevel,
+                ),
                 labelFor: (value) => value.label,
                 onSelected: (value) => runGuardedUiAction(
                   context,
